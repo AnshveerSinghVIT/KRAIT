@@ -1,0 +1,129 @@
+"""FastAPI application for Driver Guardian.
+
+Thin HTTP layer over the pipeline and manifest: submit scans (by server-side
+path or upload), poll job progress, and read reports. All durable state lives
+in the SQLite manifest, so the API process holds nothing it cannot rebuild.
+The built React frontend (frontend/dist) is served at the root when present.
+"""
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Optional
+
+from fastapi import Depends, FastAPI, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from ..config import Config, get_config
+from ..reporting import build_report, render_markdown
+from ..storage import Store
+from .service import JobRunner
+
+FRONTEND_DIST = Path(__file__).resolve().parents[3] / "frontend" / "dist"
+
+
+class ScanRequest(BaseModel):
+    path: str = Field(..., description="file or directory path on the server to scan")
+    mode: str = Field("fast", pattern="^(fast|deep)$")
+
+
+class ScanResponse(BaseModel):
+    job_id: str
+
+
+def create_app(cfg: Optional[Config] = None, *, serve_frontend: bool = True) -> FastAPI:
+    cfg = cfg or get_config()
+    runner = JobRunner(cfg, max_workers=max(1, cfg.ghidra.workers))
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        runner.shutdown()
+
+    app = FastAPI(title="Driver Guardian", version="0.1.0", lifespan=lifespan,
+                  description="Defensive Windows-driver triage: recursive discovery, "
+                              "capability + YARA detection, optional Ghidra path analysis, "
+                              "and an evidence-cited verdict.")
+    app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
+                       allow_headers=["*"])
+    app.state.runner = runner
+    app.state.cfg = cfg
+
+    def store() -> Store:
+        return runner.store
+
+    def _job_or_404(s: Store, job_id: str) -> dict:
+        job = s.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"no such job: {job_id}")
+        return job
+
+    @app.get("/api/health")
+    def health() -> dict:
+        return {"status": "ok"}
+
+    @app.get("/api/config")
+    def config() -> dict:
+        return cfg.summary()
+
+    @app.get("/api/dashboard")
+    def dashboard(s: Store = Depends(store)) -> dict:
+        return s.dashboard_counts()
+
+    @app.get("/api/jobs")
+    def jobs(limit: int = 50, s: Store = Depends(store)) -> list:
+        return s.list_jobs(limit=max(1, min(limit, 200)))
+
+    @app.post("/api/scan", response_model=ScanResponse)
+    def scan(req: ScanRequest) -> ScanResponse:
+        src = Path(req.path)
+        if not src.exists():
+            raise HTTPException(status_code=400, detail=f"path does not exist: {src}")
+        return ScanResponse(job_id=runner.submit_path(src, mode=req.mode))
+
+    @app.post("/api/scan/upload", response_model=ScanResponse)
+    async def scan_upload(file: UploadFile, mode: str = "fast") -> ScanResponse:
+        if mode not in ("fast", "deep"):
+            raise HTTPException(status_code=400, detail="mode must be 'fast' or 'deep'")
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=400, detail="uploaded file is empty")
+        return ScanResponse(job_id=runner.submit_upload(file.filename or "upload.bin", data, mode))
+
+    @app.get("/api/jobs/{job_id}")
+    def job(job_id: str, s: Store = Depends(store)) -> dict:
+        return _job_or_404(s, job_id)
+
+    @app.get("/api/jobs/{job_id}/events")
+    def events(job_id: str, after: int = 0, s: Store = Depends(store)) -> dict:
+        _job_or_404(s, job_id)
+        rows = s.events(job_id, after_id=after)
+        last = rows[-1]["id"] if rows else after
+        return {"events": rows, "last_id": last}
+
+    @app.get("/api/jobs/{job_id}/report")
+    def report(job_id: str, s: Store = Depends(store)) -> dict:
+        _job_or_404(s, job_id)
+        return build_report(s, job_id)
+
+    @app.get("/api/jobs/{job_id}/report.md", response_class=PlainTextResponse)
+    def report_markdown(job_id: str, s: Store = Depends(store)) -> str:
+        _job_or_404(s, job_id)
+        return render_markdown(build_report(s, job_id))
+
+    if serve_frontend and FRONTEND_DIST.is_dir():
+        app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")
+    else:
+        @app.get("/", response_class=HTMLResponse)
+        def index() -> str:
+            return ("<h1>Driver Guardian API</h1>"
+                    "<p>The API is running. Build the frontend (frontend/dist) to serve the UI "
+                    "here, or open <a href='/docs'>/docs</a>.</p>")
+
+    return app
+
+
+app = create_app()

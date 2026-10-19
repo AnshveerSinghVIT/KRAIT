@@ -99,17 +99,27 @@ def _analyze_one(store: Store, art: dict, key: str,
 
 def run_scan(input_path: str | Path, mode: str = "fast", store: Optional[Store] = None,
              cfg: Optional[Config] = None,
-             progress: Optional[Callable[[str], None]] = None) -> str:
-    """Scan a file or directory. Returns the job id."""
+             progress: Optional[Callable[[str], None]] = None,
+             job_id: Optional[str] = None) -> str:
+    """Scan a file or directory. Returns the job id.
+
+    ``job_id`` lets a caller (such as the API) pre-create the job row, return
+    its id to the client, and run this synchronously in a background thread.
+    """
     cfg = cfg or get_config()
     store = store or Store(cfg.db_path)
     say = progress or (lambda _m: None)
     src = Path(input_path).resolve()
     if not src.exists():
+        if job_id is not None:
+            store.update_job(job_id, status="failed", error=f"scan input does not exist: {src}")
         raise FileNotFoundError(f"scan input does not exist: {src}")
     if not (src.is_file() or src.is_dir()):
+        if job_id is not None:
+            store.update_job(job_id, status="failed",
+                             error=f"scan input is not a regular file or directory: {src}")
         raise ValueError(f"scan input is not a regular file or directory: {src}")
-    jid = store.create_job(str(src), src.name, mode, {"mode": mode})
+    jid = job_id or store.create_job(str(src), src.name, mode, {"mode": mode})
     store.update_job(jid, status="running", stage="discovery")
     t0 = time.monotonic()
     try:
@@ -163,7 +173,8 @@ def run_scan(input_path: str | Path, mode: str = "fast", store: Optional[Store] 
 
 def run_and_report(input_path: str | Path, output_dir: str | Path, mode: str = "fast",
                    store: Optional[Store] = None, cfg: Optional[Config] = None,
-                   progress: Optional[Callable[[str], None]] = None) -> tuple[str, dict, dict]:
+                   progress: Optional[Callable[[str], None]] = None,
+                   job_id: Optional[str] = None) -> tuple[str, dict, dict]:
     """Run a scan and persist JSON and Markdown reports for its completed job.
 
     Reporting is imported lazily because the reporting module uses the static
@@ -176,7 +187,8 @@ def run_and_report(input_path: str | Path, output_dir: str | Path, mode: str = "
     say = progress or (lambda _m: None)
     from .reporting import build_report, write_reports
     try:
-        job_id = run_scan(input_path, mode=mode, store=active_store, cfg=cfg, progress=say)
+        job_id = run_scan(input_path, mode=mode, store=active_store, cfg=cfg, progress=say,
+                          job_id=job_id)
         say("building report")
         report = build_report(active_store, job_id)
         paths = write_reports(report, output_dir)

@@ -38,6 +38,10 @@ def build_parser() -> argparse.ArgumentParser:
     jobs.add_argument("--limit", type=int, default=20, help="maximum number of jobs (default: 20)")
 
     commands.add_parser("config", help="show the resolved runtime configuration as JSON")
+
+    serve = commands.add_parser("serve", help="run the FastAPI backend (and UI if built)")
+    serve.add_argument("--host", default="127.0.0.1", help="bind host (default: 127.0.0.1)")
+    serve.add_argument("--port", type=int, default=8077, help="bind port (default: 8077)")
     return parser
 
 
@@ -89,6 +93,20 @@ def _report(args: argparse.Namespace, cfg: Config) -> int:
     return 0
 
 
+def _serve(args: argparse.Namespace, cfg: Config) -> int:
+    import uvicorn
+
+    from .api import create_app
+    from .config import set_config
+
+    set_config(cfg)  # make this the process-wide config the app reads
+    app = create_app(cfg)
+    print(f"Driver Guardian API on http://{args.host}:{args.port} (docs at /docs)",
+          file=sys.stderr)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    return 0
+
+
 def _jobs(args: argparse.Namespace, cfg: Config) -> int:
     if args.limit < 1:
         raise ValueError("--limit must be at least 1")
@@ -116,6 +134,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _report(args, cfg)
         if args.command == "jobs":
             return _jobs(args, cfg)
+        if args.command == "serve":
+            return _serve(args, cfg)
         if args.command == "config":
             print(json.dumps(cfg.summary(), indent=2, sort_keys=True))
             return 0
