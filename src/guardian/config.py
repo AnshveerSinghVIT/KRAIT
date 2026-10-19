@@ -155,7 +155,9 @@ class LLMConfig:
     base_url: str = "http://127.0.0.1:11434"
     model: str = "qwen2.5-coder:7b"
     # Hosted provider (Gemini). The key is read from this env var, never stored.
-    gemini_model: str = "gemini-2.5-flash"
+    # gemini-2.5-* is retired for new API keys; override with GUARDIAN_GEMINI_MODEL.
+    gemini_model: str = field(
+        default_factory=lambda: os.environ.get("GUARDIAN_GEMINI_MODEL", "gemini-3.8-flash"))
     gemini_api_key_env: str = "GEMINI_API_KEY"
     timeout_s: int = 120
     max_concurrency: int = 1

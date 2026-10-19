@@ -164,5 +164,36 @@ def test_build_provider_gemini_needs_key(monkeypatch):
     assert provider is not None and provider.name == "gemini"
 
 
+class _Resp:
+    def __init__(self, status, body):
+        self.status_code, self._body, self.text = status, body, json.dumps(body)
+
+    def json(self):
+        return self._body
+
+
+def test_gemini_skips_thought_parts_and_reports_errors(monkeypatch):
+    import httpx
+    import pytest
+    from guardian.verdict import GeminiProvider
+
+    ok = {"candidates": [{"content": {"parts": [
+        {"text": "thinking...", "thought": True}, {"text": '{"verdict": "inconclusive"}'}]}}]}
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: _Resp(200, ok))
+    assert GeminiProvider("k-secret").complete("s", "u") == '{"verdict": "inconclusive"}'
+
+    err = {"error": {"message": "model retired; key=k-secret"}}
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: _Resp(404, err))
+    with pytest.raises(ProviderError) as e:
+        GeminiProvider("k-secret").complete("s", "u")
+    assert "404" in str(e.value) and "model retired" in str(e.value)
+    assert "k-secret" not in str(e.value)
+
+
+def test_gemini_model_env_override(monkeypatch):
+    monkeypatch.setenv("GUARDIAN_GEMINI_MODEL", "gemini-custom")
+    assert LLMConfig().gemini_model == "gemini-custom"
+
+
 def test_build_provider_off_when_disabled():
     assert build_provider(Config(llm=LLMConfig(enabled=False))) is None

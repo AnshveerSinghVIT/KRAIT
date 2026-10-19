@@ -33,7 +33,7 @@ class GeminiProvider(Provider):
     name = "gemini"
     ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
-    def __init__(self, api_key: str, model: str = "gemini-2.5-flash", timeout_s: int = 120):
+    def __init__(self, api_key: str, model: str = "gemini-3.8-flash", timeout_s: int = 120):
         if not api_key:
             raise ProviderError("gemini: no API key configured")
         self._api_key = api_key
@@ -55,12 +55,24 @@ class GeminiProvider(Provider):
         except Exception as e:
             raise ProviderError(f"gemini request failed: {type(e).__name__}") from None
         if resp.status_code != 200:
-            raise ProviderError(f"gemini HTTP {resp.status_code}")
+            raise ProviderError(f"gemini HTTP {resp.status_code}: {self._error_message(resp)}")
         try:
-            data = resp.json()
-            return data["candidates"][0]["content"]["parts"][0]["text"]
+            parts = resp.json()["candidates"][0]["content"]["parts"]
+            # Thinking models may return "thought" parts before the answer.
+            text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
         except Exception:
             raise ProviderError("gemini: unexpected response shape") from None
+        if not text.strip():
+            raise ProviderError("gemini: empty response")
+        return text
+
+    def _error_message(self, resp) -> str:
+        """Google's error message, trimmed, with the key redacted defensively."""
+        try:
+            msg = resp.json()["error"]["message"]
+        except Exception:
+            msg = resp.text or ""
+        return msg.replace(self._api_key, "<key>")[:300]
 
 
 class OllamaProvider(Provider):

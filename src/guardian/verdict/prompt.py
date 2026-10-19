@@ -41,6 +41,10 @@ Rules:
    accepted rule) is sufficient on its own for "vulnerable".
 4. Access-control signals (ProbeForRead/Write, privilege checks, secure device \
    creation) on a reachable path argue against "vulnerable".
+5. Describe evidence accurately. "ghidra" evidence is call-graph reachability \
+   from a recovered dispatch handler plus which check APIs are called on that \
+   path; it is not decompilation and does not see checks written inline \
+   without an API call. Do not claim more certainty than that.
 
 Respond with ONLY a JSON object, no prose, in this exact shape:
 {
