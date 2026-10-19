@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from .config import Config
+from .config import Config, LLMConfig
 from .pipeline import run_and_report
 from .reporting import build_report, write_reports
 from .storage import Store
@@ -20,6 +20,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--work-dir", type=Path, help="runtime directory (default: project work directory)")
     parser.add_argument("--database", type=Path, help="SQLite manifest path (default: <work-dir>/guardian.sqlite)")
+    parser.add_argument("--llm", choices=["off", "gemini", "ollama"],
+                        help="final-verdict LLM (default: $GUARDIAN_LLM or off). Gemini reads "
+                             "GEMINI_API_KEY from .env; only the structured evidence bundle "
+                             "(hashes, API names, evidence IDs) is sent, never the binary")
     parser.add_argument("--version", action="version", version="driver-guardian 0.1.0")
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
 
@@ -58,9 +62,11 @@ def build_parser() -> argparse.ArgumentParser:
 def _config(args: argparse.Namespace) -> Config:
     work_dir = args.work_dir.resolve() if args.work_dir else None
     database = args.database.resolve() if args.database else None
-    if work_dir is None:
-        return Config(db_path=database)
-    return Config(work_dir=work_dir, db_path=database)
+    cfg = Config(db_path=database) if work_dir is None else Config(work_dir=work_dir, db_path=database)
+    if getattr(args, "llm", None):
+        cfg.llm = LLMConfig(enabled=args.llm != "off",
+                            provider=args.llm if args.llm != "off" else cfg.llm.provider)
+    return cfg
 
 
 def _report_dir(cfg: Config, supplied: Path | None) -> Path:

@@ -160,6 +160,14 @@ class LLMConfig:
     timeout_s: int = 120
     max_concurrency: int = 1
 
+    @classmethod
+    def from_env(cls) -> "LLMConfig":
+        """GUARDIAN_LLM=off|gemini|ollama selects the verdict LLM (default off)."""
+        choice = os.environ.get("GUARDIAN_LLM", "off").strip().lower()
+        if choice in ("gemini", "ollama"):
+            return cls(enabled=True, provider=choice)
+        return cls()
+
     @property
     def api_key(self) -> Optional[str]:
         return os.environ.get(self.gemini_api_key_env)
@@ -186,7 +194,7 @@ class Config:
     resources: ResourceInfo = field(default_factory=ResourceInfo.detect)
     limits: SafetyLimits = field(default_factory=SafetyLimits)
     ghidra: GhidraConfig = field(default=None)  # type: ignore[assignment]
-    llm: LLMConfig = field(default_factory=LLMConfig)
+    llm: LLMConfig = field(default_factory=LLMConfig.from_env)
     sevenzip: Optional[str] = None
     yara_rules_dir: Optional[Path] = None
     # Memory budget for the whole analysis stage (GiB). Auto mode leaves
