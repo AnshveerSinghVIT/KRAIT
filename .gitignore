@@ -39,3 +39,6 @@ benchmarks/corpus/
 .env
 .env.*
 !.env.example
+
+# Local benchmark labels (reference machine-specific corpus)
+benchmarks/labels.local.csv
