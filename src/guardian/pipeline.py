@@ -16,6 +16,7 @@ from .config import Config, get_config
 from .discovery import DiscoveryEngine
 from .ghidra import GHIDRA_STAGE_VERSION
 from .storage import Store
+from .verdict import VERDICT_VERSION, build_provider, decide
 from .yara_scan import YARA_SCAN_VERSION, YaraScanner
 
 PIPELINE_VERSION = "2"
@@ -28,9 +29,14 @@ def static_cache_key(cfg: Optional[Config] = None,
     cfg = cfg or get_config()
     scanner = scanner or YaraScanner(cfg.yara_rules_dir)
     key = (f"pipe{PIPELINE_VERSION}-insp{INSPECT_VERSION}-eng{ENGINE_VERSION}"
-           f"-cat{load_catalog().version}-yara{YARA_SCAN_VERSION}.{scanner.fingerprint()}")
+           f"-cat{load_catalog().version}-yara{YARA_SCAN_VERSION}.{scanner.fingerprint()}"
+           f"-verdict{VERDICT_VERSION}")
     if deep:
         key += f"-ghidra{GHIDRA_STAGE_VERSION}"
+    if cfg.llm.configured:
+        # Only when the LLM actually runs: its verdict is non-deterministic, so
+        # a config change must not reuse a cached deterministic-only result.
+        key += f"-llm.{cfg.llm.fingerprint()}"
     return key
 
 
@@ -56,7 +62,8 @@ def _ghidra_evidence(store: Store, path: Path, sha256: str, cfg: Config) -> Opti
 
 def _analyze_one(store: Store, art: dict, key: str,
                  scanner: Optional[YaraScanner] = None,
-                 cfg: Optional[Config] = None, deep: bool = False) -> tuple[dict, bool]:
+                 cfg: Optional[Config] = None, deep: bool = False,
+                 provider=None) -> tuple[dict, bool]:
     """Return (result, cache_hit) for one artifact's content."""
     cached = store.get_analysis(art["sha256"], "static", key)
     if cached and cached["status"] == "ok":
@@ -76,8 +83,11 @@ def _analyze_one(store: Store, art: dict, key: str,
             ghidra_result = _ghidra_evidence(store, path, art["sha256"], cfg)
             if ghidra_result and ghidra_result.get("paths"):
                 apply_path_evidence(a, ghidra_result["paths"])
-        result = {"inspection": insp.as_dict(), "assessment": a.as_dict(),
-                  "yara": yr.as_dict() if yr else None, "ghidra": ghidra_result}
+        assessment = a.as_dict()
+        verdict = decide(assessment, cfg, provider=provider).as_dict()
+        result = {"inspection": insp.as_dict(), "assessment": assessment,
+                  "yara": yr.as_dict() if yr else None, "ghidra": ghidra_result,
+                  "verdict": verdict}
         store.put_analysis(art["sha256"], "static", key, "ok", result,
                            duration=time.monotonic() - t0)
         return result, False
@@ -118,6 +128,10 @@ def run_scan(input_path: str | Path, mode: str = "fast", store: Optional[Store] 
         scanner = YaraScanner(cfg.yara_rules_dir)
         if not scanner.available:
             store.event(jid, "yara", f"YARA disabled: {scanner.reason}", "warning")
+        provider = build_provider(cfg)
+        if cfg.llm.enabled and provider is None:
+            store.event(jid, "verdict", "LLM verdict enabled but provider is not configured; "
+                        "using deterministic verdict", "warning")
         key = static_cache_key(cfg, scanner, deep=deep)
         targets = [a for a in store.artifacts_for_job(jid)
                    if a["relevance"] in ANALYZE_RELEVANCE and a["sha256"]
@@ -125,7 +139,7 @@ def run_scan(input_path: str | Path, mode: str = "fast", store: Optional[Store] 
         hits = errors = 0
         for n, art in enumerate(targets, 1):
             try:
-                _, hit = _analyze_one(store, art, key, scanner, cfg, deep)
+                _, hit = _analyze_one(store, art, key, scanner, cfg, deep, provider)
                 hits += hit
                 store.update_artifact(art["id"], status="analyzed")
             except Exception as e:

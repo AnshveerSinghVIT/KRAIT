@@ -87,12 +87,14 @@ def _candidate_record(artifact: dict, analysis: dict, origins: list[list[dict]])
     """Make the risk-ranked driver view small while retaining all origins."""
     result = analysis.get("result") or {}
     assessment = result.get("assessment") if isinstance(result, dict) else None
+    verdict = result.get("verdict") if isinstance(result, dict) else None
     return {
         "artifact_id": artifact["id"],
         "sha256": artifact["sha256"],
         "name": artifact["name"],
         "relevance": artifact["relevance"],
         "analysis_status": analysis["status"],
+        "verdict": verdict,
         "assessment": assessment,
         "origins": origins,
     }
@@ -157,6 +159,13 @@ def build_report(store: Store, job_id: str) -> dict:
         len((candidate.get("assessment") or {}).get("findings", []))
         for candidate in candidates
     )
+    verdicts = Counter(
+        (candidate.get("verdict") or {}).get("verdict", "none") for candidate in candidates
+    )
+    verdict_sources = Counter(
+        (candidate.get("verdict") or {}).get("source") for candidate in candidates
+        if candidate.get("verdict")
+    )
 
     return {
         "report_version": REPORT_VERSION,
@@ -187,6 +196,8 @@ def build_report(store: Store, job_id: str) -> dict:
             },
             "driver_risk": dict(sorted(risk_bands.items(), key=lambda item: BAND_ORDER.get(item[0], 99))),
             "finding_count": finding_count,
+            "verdicts": dict(sorted(verdicts.items())),
+            "verdict_sources": dict(sorted(verdict_sources.items())),
         },
         "driver_assessments": candidates,
         "artifacts": records,
@@ -254,6 +265,19 @@ def render_markdown(report: dict) -> str:
             f"- SHA-256: `{_md(candidate['sha256'])}`",
             f"- Summary: {_md(assessment.get('summary'))}",
         ])
+        verdict = candidate.get("verdict")
+        if verdict:
+            src = verdict.get("source")
+            label = "LLM" if src == "llm" else "deterministic"
+            if verdict.get("model"):
+                label += f" ({_md(verdict['model'])})"
+            lines.append(
+                f"- **Verdict: {_md(verdict.get('verdict')).upper()}** "
+                f"(confidence {verdict.get('confidence')}, {label}) — {_md(verdict.get('rationale'))}")
+            if verdict.get("cited_evidence_ids"):
+                lines.append(f"- Cited evidence: {_md(', '.join(verdict['cited_evidence_ids']))}")
+            if verdict.get("fallback_reason"):
+                lines.append(f"- Fallback: {_md(verdict['fallback_reason'])}")
         for path in _provenance_text(candidate["origins"]):
             lines.append(f"- Provenance: {_md(path)}")
         findings = assessment.get("findings", [])

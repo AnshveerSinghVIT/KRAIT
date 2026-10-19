@@ -33,6 +33,32 @@ def _which(*names: str) -> Optional[str]:
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
+def load_dotenv(path: Optional[Path] = None) -> None:
+    """Load KEY=VALUE lines from the project .env into os.environ.
+
+    Dependency-free and conservative: existing environment variables win, so
+    nothing already set by the shell is overwritten, and a missing or malformed
+    file is ignored. Secrets stay in .env (gitignored), never in code.
+    """
+    env_file = path or PROJECT_ROOT / ".env"
+    try:
+        text = env_file.read_text(encoding="utf-8")
+    except OSError:
+        return
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+load_dotenv()
+
+
 def _default_work_dir() -> Path:
     """Runtime scratch area: GUARDIAN_WORK, else <project>/work (gitignored).
 
@@ -116,11 +142,41 @@ class GhidraConfig:
 
 @dataclass
 class LLMConfig:
+    """Final-verdict LLM settings.
+
+    The LLM is the final BYOVD decision-maker, but only over structured
+    evidence: it must cite evidence IDs the engine produced, and a validator
+    rejects any uncited or invented claim. When disabled or unreachable, the
+    deterministic risk band is the verdict instead.
+    """
     enabled: bool = False
+    provider: str = "gemini"            # gemini | ollama
+    # Local provider (Ollama).
     base_url: str = "http://127.0.0.1:11434"
     model: str = "qwen2.5-coder:7b"
+    # Hosted provider (Gemini). The key is read from this env var, never stored.
+    gemini_model: str = "gemini-2.5-flash"
+    gemini_api_key_env: str = "GEMINI_API_KEY"
     timeout_s: int = 120
     max_concurrency: int = 1
+
+    @property
+    def api_key(self) -> Optional[str]:
+        return os.environ.get(self.gemini_api_key_env)
+
+    @property
+    def configured(self) -> bool:
+        """Whether the selected provider has what it needs to run."""
+        if not self.enabled:
+            return False
+        if self.provider == "gemini":
+            return bool(self.api_key)
+        return bool(self.base_url)
+
+    def fingerprint(self) -> str:
+        """Identity of the verdict configuration, for cache keys."""
+        model = self.gemini_model if self.provider == "gemini" else self.model
+        return f"{self.provider}.{model}"
 
 
 @dataclass
@@ -190,6 +246,8 @@ class Config:
             "ghidra_heap_gb": self.ghidra.per_worker_heap_gb,
             "sevenzip": self.sevenzip,
             "llm_enabled": self.llm.enabled,
+            "llm_provider": self.llm.provider,
+            "llm_configured": self.llm.configured,
             "yara_rules_dir": str(self.yara_rules_dir),
         }
         return d
