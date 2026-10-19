@@ -24,7 +24,13 @@ from typing import Optional
 from .catalog import Catalog, load_catalog
 from .pe_inspect import PEInspection
 
-ENGINE_VERSION = "1"
+ENGINE_VERSION = "2"
+
+# An analyst-reviewed identity match needs no capability evidence to matter:
+# the driver itself is the problem (it can be loaded for kernel access), so it
+# gets its own finding at full category weight.
+KNOWN_VULNERABLE_CATEGORY = "known_vulnerable_driver"
+KNOWN_VULNERABLE_WEIGHT = 40
 
 # Multiplier on a category weight (max 40). x2 maps a fully unprotected
 # top-weight capability to 80 = critical. Exposed-but-access-controlled stays
@@ -108,7 +114,14 @@ def _band(score: float) -> str:
 
 
 def assess(insp: PEInspection, catalog: Optional[Catalog] = None,
-           known_vulnerable: bool = False, yara_matches: Optional[list] = None) -> Assessment:
+           known_vulnerable: bool = False, yara_matches: Optional[list] = None,
+           known_vulnerable_rules: Optional[list] = None) -> Assessment:
+    """Assess one inspected binary.
+
+    ``yara_matches`` lists every matching rule (informational). When
+    ``known_vulnerable`` is set, ``known_vulnerable_rules`` names the
+    authoritative rules responsible, each becoming a citable evidence item.
+    """
     cat = catalog or load_catalog()
     a = Assessment(sha256=insp.sha256, catalog_version=cat.version)
 
@@ -187,6 +200,29 @@ def assess(insp: PEInspection, catalog: Optional[Catalog] = None,
             f.rationale += (" No user-mode interface was found in this binary, so the capability "
                             "may be internal to the driver's own hardware handling.")
         a.findings.append(f)
+
+    if known_vulnerable:
+        rules = known_vulnerable_rules or []
+        kv_ev = [Evidence(_ev_id("yara", r), "yara", f"matched reviewed detection rule {r}",
+                          "rules/accepted") for r in rules]
+        if not kv_ev:
+            kv_ev = [Evidence(_ev_id("yara", "known_vulnerable"), "yara",
+                              "flagged known-vulnerable by an external source", None)]
+        score = KNOWN_VULNERABLE_WEIGHT * TIER_SCORE["known_vulnerable"] * SCORE_SCALE
+        a.findings.append(Finding(
+            category=KNOWN_VULNERABLE_CATEGORY,
+            title="Known vulnerable driver",
+            tier="known_vulnerable",
+            severity=_band(score),
+            score=round(min(score, 100.0), 1),
+            description="An analyst-reviewed detection rule identifies this binary as a "
+                        "known-vulnerable or known-bad driver.",
+            rationale="Known-vulnerable signed drivers are loaded to obtain kernel access "
+                      "(bring-your-own-vulnerable-driver). Block it by hash or certificate "
+                      "regardless of what its capability evidence shows.",
+            evidence=kv_ev + interface_ev[:3],
+            protections_seen=sorted(protections),
+        ))
 
     # Writable+executable sections are a packing/obfuscation signal, not a
     # capability, so they are reported but weighted lightly.

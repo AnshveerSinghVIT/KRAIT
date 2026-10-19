@@ -14,26 +14,37 @@ from .capabilities import ENGINE_VERSION, INSPECT_VERSION, assess, inspect, load
 from .config import Config, get_config
 from .discovery import DiscoveryEngine
 from .storage import Store
+from .yara_scan import YARA_SCAN_VERSION, YaraScanner
 
-PIPELINE_VERSION = "1"
+PIPELINE_VERSION = "2"
 ANALYZE_RELEVANCE = ("driver", "efi_driver", "pe")
 
 
-def static_cache_key() -> str:
+def static_cache_key(cfg: Optional[Config] = None,
+                     scanner: Optional[YaraScanner] = None) -> str:
+    cfg = cfg or get_config()
+    scanner = scanner or YaraScanner(cfg.yara_rules_dir)
     return (f"pipe{PIPELINE_VERSION}-insp{INSPECT_VERSION}-eng{ENGINE_VERSION}"
-            f"-cat{load_catalog().version}")
+            f"-cat{load_catalog().version}-yara{YARA_SCAN_VERSION}.{scanner.fingerprint()}")
 
 
-def _analyze_one(store: Store, art: dict, key: str) -> tuple[dict, bool]:
+def _analyze_one(store: Store, art: dict, key: str,
+                 scanner: Optional[YaraScanner] = None) -> tuple[dict, bool]:
     """Return (result, cache_hit) for one artifact's content."""
     cached = store.get_analysis(art["sha256"], "static", key)
     if cached and cached["status"] == "ok":
         return cached["result"], True
     t0 = time.monotonic()
     try:
-        insp = inspect(Path(art["stored_path"]), art["sha256"])
-        a = assess(insp)
-        result = {"inspection": insp.as_dict(), "assessment": a.as_dict()}
+        path = Path(art["stored_path"])
+        insp = inspect(path, art["sha256"])
+        yr = scanner.scan_file(path) if scanner is not None else None
+        a = assess(insp,
+                   known_vulnerable=bool(yr and yr.known_vulnerable),
+                   yara_matches=yr.match_names() if yr else None,
+                   known_vulnerable_rules=yr.authoritative_rules if yr else None)
+        result = {"inspection": insp.as_dict(), "assessment": a.as_dict(),
+                  "yara": yr.as_dict() if yr else None}
         store.put_analysis(art["sha256"], "static", key, "ok", result,
                            duration=time.monotonic() - t0)
         return result, False
@@ -65,14 +76,17 @@ def run_scan(input_path: str | Path, mode: str = "fast", store: Optional[Store] 
             f"{stats.drivers} drivers)")
 
         store.update_job(jid, stage="static_analysis", stats={"discovery": stats.as_dict()})
-        key = static_cache_key()
+        scanner = YaraScanner(cfg.yara_rules_dir)
+        if not scanner.available:
+            store.event(jid, "yara", f"YARA disabled: {scanner.reason}", "warning")
+        key = static_cache_key(cfg, scanner)
         targets = [a for a in store.artifacts_for_job(jid)
                    if a["relevance"] in ANALYZE_RELEVANCE and a["sha256"]
                    and not a["duplicate_of"]]
         hits = errors = 0
         for n, art in enumerate(targets, 1):
             try:
-                _, hit = _analyze_one(store, art, key)
+                _, hit = _analyze_one(store, art, key, scanner)
                 hits += hit
                 store.update_artifact(art["id"], status="analyzed")
             except Exception as e:

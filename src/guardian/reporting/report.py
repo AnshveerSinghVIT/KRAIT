@@ -109,7 +109,10 @@ def build_report(store: Store, job_id: str) -> dict:
     if job is None:
         raise KeyError(f"no such job: {job_id}")
 
-    cache_key = static_cache_key()
+    # Prefer the key the scan actually used: recomputing it here could differ
+    # if the scan ran with another rules directory or config.
+    cache_key = ((job.get("stats") or {}).get("analysis") or {}).get("cache_key") \
+        or static_cache_key()
     artifacts = store.artifacts_for_job(job_id)
     analyses: dict[str, dict] = {}
     for artifact in artifacts:

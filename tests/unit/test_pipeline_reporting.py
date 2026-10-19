@@ -58,6 +58,32 @@ def test_run_and_report_writes_both_formats(store, cfg, tmp_path, pe_bytes):
     assert messages[-2:] == ["building report", f"wrote reports to {tmp_path / 'output'}"]
 
 
+def test_accepted_yara_rule_escalates_to_known_vulnerable(tmp_path, pe_bytes):
+    pytest.importorskip("yara")
+    from guardian.config import Config
+    from guardian.storage import Store
+
+    rules = tmp_path / "rules"
+    (rules / "accepted").mkdir(parents=True)
+    (rules / "accepted" / "kv.yar").write_text(
+        'rule Test_KnownVulnDriver { strings: $a = "GUARDIAN_KV_MARKER" condition: $a }')
+    cfg = Config(work_dir=tmp_path / "work", yara_rules_dir=rules)
+    store = Store(cfg.db_path)
+    try:
+        source = tmp_path / "vuln.sys"
+        source.write_bytes(pe_bytes(subsystem=1, payload=b"GUARDIAN_KV_MARKER"))
+        report = build_report(store, run_scan(source, store=store, cfg=cfg))
+    finally:
+        store.close()
+
+    assessment = report["driver_assessments"][0]["assessment"]
+    assert assessment["risk_band"] == "critical"
+    top = assessment["findings"][0]
+    assert top["category"] == "known_vulnerable_driver" and top["tier"] == "known_vulnerable"
+    assert any(e["kind"] == "yara" and "Test_KnownVulnDriver" in e["detail"] for e in top["evidence"])
+    assert "yara" in report["static_cache_key"]
+
+
 def test_report_rejects_unknown_job_and_scan_rejects_missing_input(store, cfg, tmp_path):
     with pytest.raises(KeyError, match="no such job"):
         build_report(store, "does-not-exist")
