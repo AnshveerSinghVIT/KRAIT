@@ -32,7 +32,7 @@ from typing import Optional
 from ..capabilities.catalog import Catalog, load_catalog
 from ..config import Config, get_config
 
-GHIDRA_STAGE_VERSION = "1"
+GHIDRA_STAGE_VERSION = "2"
 SCRIPT_NAME = "DriverPathEvidence.java"
 # Resolve the shipped scripts directory relative to the project root.
 SCRIPTS_DIR = Path(__file__).resolve().parents[3] / "ghidra_scripts"
@@ -48,6 +48,9 @@ class GhidraResult:
     # call_site, from_dispatch, checks[].
     paths: list = field(default_factory=list)
     dispatch_routines: list = field(default_factory=list)
+    # False when no handler registration was recovered; paths are then
+    # reported with from_dispatch=False and cannot upgrade a finding.
+    dispatch_resolved: bool = False
     stdout_tail: Optional[str] = None
     returncode: Optional[int] = None
 
@@ -65,9 +68,11 @@ def script_config(catalog: Optional[Catalog] = None) -> dict:
     """
     cat = catalog or load_catalog()
     categories: dict[str, str] = {}
-    for key, c in cat.categories.items():
+    for c in cat.categories.values():
         for api in c.apis:
-            categories[api.lower()] = key
+            # Use the engine's own lookup so an API listed under two categories
+            # gets the same one here as in the static finding it must upgrade.
+            categories[api.lower()] = cat.category_for(api).key
     checks: dict[str, str] = {}
     for name, apis in cat.protections.items():
         for api in apis:
@@ -199,6 +204,8 @@ def analyze(binary: Path, cfg: Optional[Config] = None,
             return res
         try:
             res.paths, res.dispatch_routines = parse_results(output_path, cat)
+            res.dispatch_resolved = bool(
+                json.loads(output_path.read_text(encoding="utf-8")).get("dispatch_resolved"))
             res.ok = True
         except Exception as e:
             res.reason = f"could not parse Ghidra output: {type(e).__name__}: {e}"

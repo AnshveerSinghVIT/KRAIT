@@ -24,7 +24,7 @@ from typing import Optional
 from .catalog import Catalog, load_catalog
 from .pe_inspect import PEInspection
 
-ENGINE_VERSION = "2"
+ENGINE_VERSION = "3"
 
 # An analyst-reviewed identity match needs no capability evidence to matter:
 # the driver itself is the problem (it can be loaded for kernel access), so it
@@ -248,7 +248,7 @@ def assess(insp: PEInspection, catalog: Optional[Catalog] = None,
     return a
 
 
-def _summarize(a: Assessment, insp: PEInspection) -> str:
+def _summarize(a: Assessment, insp: Optional[PEInspection]) -> str:
     if not a.is_driver:
         return "Not a kernel-mode driver; no driver capability assessment performed."
     if not a.findings:
@@ -302,4 +302,5 @@ def apply_path_evidence(a: Assessment, paths: list[dict], catalog: Optional[Cata
             f.score = round(cat.categories[f.category].weight * TIER_SCORE[new_tier] * SCORE_SCALE, 1)
             f.severity = _band(f.score)
     _rescore(a)
+    a.summary = _summarize(a, None)  # the static summary no longer matches the new tiers
     return a

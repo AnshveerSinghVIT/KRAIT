@@ -84,14 +84,17 @@ public class DriverPathEvidence extends GhidraScript {
         Set<Function> dispatch = findDispatchRoutines(apiAt, directCalls);
 
         List<Map<String, Object>> paths = new ArrayList<>();
+        // When handlers were not recovered, the fallback "entries" are just the
+        // functions that call a dangerous API; list none as dispatch routines.
+        Set<Function> reported = dispatchResolved ? dispatch : new HashSet<>();
         for (Function entry : dispatch) {
             traverse(entry, directCalls, directChecks, paths);
             if (paths.size() >= MAX_PATHS) break;
         }
 
-        writeJson(args[1], dispatch, paths);
-        println("DriverPathEvidence: " + dispatch.size() + " dispatch routines, "
-                + paths.size() + " reachable dangerous call sites");
+        writeJson(args[1], reported, paths);
+        println("DriverPathEvidence: dispatch_resolved=" + dispatchResolved + ", "
+                + reported.size() + " dispatch routines, " + paths.size() + " dangerous call sites");
     }
 
     /* ---- config -------------------------------------------------------- */
@@ -168,39 +171,51 @@ public class DriverPathEvidence extends GhidraScript {
 
     /* ---- dispatch routine identification ------------------------------ */
 
+    /** True for code defined in this binary (not an import stub or thunk). */
+    private boolean isInternal(Function f) {
+        return f != null && !f.isExternal() && !f.isThunk();
+    }
+
+    private boolean dispatchResolved = false;
+
     private Set<Function> findDispatchRoutines(Map<Address, String> apiAt,
                                                Map<Function, Set<String>> directCalls) {
         Set<Function> dispatch = new HashSet<>();
         FunctionManager fm = currentProgram.getFunctionManager();
         ReferenceManager rm = currentProgram.getReferenceManager();
 
-        // Functions that set up devices/queues are DriverEntry/AddDevice; the
-        // dispatch handlers are the function pointers stored nearby. Without
-        // reliable table-index recovery, treat the setup function AND every
-        // function it directly calls as candidate dispatch entries.
+        // Setup functions (DriverEntry / AddDevice) are the ones that create a
+        // device or WDF queue. They register handlers by *storing* function
+        // addresses (DriverObject->MajorFunction[i] = Handler, or a WDF
+        // callback struct), so a handler shows up as a non-call reference to an
+        // internal function's entry point from inside the setup function. Calls
+        // made by the setup function are init-time code and are NOT entries.
         Set<Address> dispatchApiAddrs = new HashSet<>();
         for (Map.Entry<Address, String> e : apiAt.entrySet()) {
             if (dispatchApis.contains(e.getValue().toLowerCase())) dispatchApiAddrs.add(e.getKey());
         }
         for (Function f : fm.getFunctions(true)) {
+            if (!isInternal(f)) continue;
             boolean setsUpDevice = false;
-            Address start = f.getEntryPoint();
+            List<Function> pointerTargets = new ArrayList<>();
             Address end = f.getBody().getMaxAddress();
-            for (Address a = start; a != null && a.compareTo(end) <= 0; a = a.next()) {
+            for (Address a = f.getEntryPoint(); a != null && a.compareTo(end) <= 0; a = a.next()) {
                 for (Reference ref : rm.getReferencesFrom(a)) {
-                    if (dispatchApiAddrs.contains(ref.getToAddress())) { setsUpDevice = true; break; }
+                    Address to = ref.getToAddress();
+                    if (dispatchApiAddrs.contains(to)) setsUpDevice = true;
+                    if (ref.getReferenceType().isCall() || ref.getReferenceType().isJump()) continue;
+                    Function target = fm.getFunctionAt(to);
+                    if (isInternal(target) && !target.equals(f)) pointerTargets.add(target);
                 }
-                if (setsUpDevice) break;
             }
-            if (setsUpDevice) {
-                dispatch.add(f);
-                for (Function callee : f.getCalledFunctions(monitor)) dispatch.add(callee);
-            }
+            if (setsUpDevice) dispatch.addAll(pointerTargets);
         }
-        // Fallback: if nothing matched (stripped imports), every function that
-        // itself reaches a dangerous API is treated as a dispatch entry so the
-        // scan still reports reachable-but-unknown-origin evidence.
-        if (dispatch.isEmpty()) dispatch.addAll(directCalls.keySet());
+        dispatchResolved = !dispatch.isEmpty();
+        // No handler could be recovered (stripped, packed, or an unusual
+        // registration pattern). Do NOT guess: dangerous calls are still
+        // reported, but with from_dispatch=false so the engine does not treat
+        // them as user-reachable.
+        if (!dispatchResolved) dispatch.addAll(directCalls.keySet());
         return dispatch;
     }
 
@@ -235,14 +250,14 @@ public class DriverPathEvidence extends GhidraScript {
                 p.put("api", api);
                 p.put("function", f.getName());
                 p.put("call_site", site);
-                p.put("from_dispatch", true);
+                p.put("from_dispatch", dispatchResolved);
                 p.put("depth", depth);
                 p.put("checks", new ArrayList<>(new TreeSet<>(here)));
                 paths.add(p);
                 if (paths.size() >= MAX_PATHS) return;
             }
             for (Function callee : f.getCalledFunctions(monitor)) {
-                stack.push(new Object[]{callee, depth + 1, here});
+                if (isInternal(callee)) stack.push(new Object[]{callee, depth + 1, here});
             }
         }
     }
@@ -252,7 +267,8 @@ public class DriverPathEvidence extends GhidraScript {
     private void writeJson(String path, Set<Function> dispatch,
                            List<Map<String, Object>> paths) throws Exception {
         StringBuilder sb = new StringBuilder();
-        sb.append("{\"version\":\"1\",\"dispatch_routines\":[");
+        sb.append("{\"version\":\"1\",\"dispatch_resolved\":").append(dispatchResolved)
+          .append(",\"dispatch_routines\":[");
         boolean first = true;
         TreeSet<String> names = new TreeSet<>();
         for (Function f : dispatch) names.add(f.getName());

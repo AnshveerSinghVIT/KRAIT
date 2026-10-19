@@ -33,6 +33,16 @@ def test_script_config_derives_from_catalog():
     assert all(k == k.lower() for k in sc["categories"])
 
 
+def test_script_config_agrees_with_engine_for_shared_apis():
+    """An API listed under two categories must map to the one the static
+    finding uses, or Ghidra paths for it can never upgrade that finding."""
+    from guardian.capabilities import load_catalog
+    cat = load_catalog()
+    sc = runner.script_config(cat)
+    for api, key in sc["categories"].items():
+        assert key == cat.category_for(api).key, api
+
+
 def test_build_command_shape(tmp_path):
     cfg = _cfg_with_ghidra(tmp_path)
     cmd = runner.build_command(cfg, tmp_path / "x.sys", tmp_path / "proj",
@@ -81,6 +91,7 @@ def test_analyze_success_with_mocked_subprocess(tmp_path):
         # The output path is the arg right after SCRIPT_NAME + config path.
         out_path = Path(cmd[cmd.index(runner.SCRIPT_NAME) + 2])
         out_path.write_text(json.dumps({
+            "dispatch_resolved": True,
             "dispatch_routines": ["DispatchControl"],
             "paths": [{"category": "physical_memory", "api": "MmMapIoSpace",
                        "function": "DispatchControl", "call_site": "0x1400",
@@ -89,7 +100,7 @@ def test_analyze_success_with_mocked_subprocess(tmp_path):
         return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
 
     res = runner.analyze(binary, cfg, runner=fake_run)
-    assert res.ok and res.available
+    assert res.ok and res.available and res.dispatch_resolved
     assert res.dispatch_routines == ["DispatchControl"]
     assert res.paths[0]["category"] == "physical_memory" and res.paths[0]["checks"] == []
 

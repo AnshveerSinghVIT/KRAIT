@@ -40,6 +40,18 @@ def test_unprotected_path_upgrades_and_adds_citable_evidence():
     assert a.risk_band in ("high", "critical")
 
 
+def test_summary_is_refreshed_after_upgrade():
+    a = assess(_driver_with_physmem())
+    assert "(exposed)" in a.summary
+    apply_path_evidence(a, [{
+        "category": "physical_memory", "api": "MmMapIoSpace",
+        "function": "DispatchDeviceControl", "call_site": "0x14000",
+        "from_dispatch": True, "checks": [],
+    }])
+    assert "(unprotected)" in a.summary
+    assert f"{a.risk_score}/100 ({a.risk_band})" in a.summary
+
+
 def test_checked_path_is_reachable_not_unprotected():
     a = assess(_driver_with_physmem())
     apply_path_evidence(a, [{
