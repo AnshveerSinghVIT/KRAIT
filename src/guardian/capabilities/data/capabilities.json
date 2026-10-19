@@ -1,5 +1,5 @@
 {
-  "version": "2",
+  "version": "3",
   "_comment": "Triage signatures for Windows kernel drivers. Presence of an API is an observed capability only. The finding engine requires a reachable dispatch path AND absent access control before raising severity. Categories follow the public vulnerable-driver literature (LOLDrivers, Microsoft driver block list rationale).",
   "categories": {
     "physical_memory": {
@@ -68,24 +68,31 @@
         "HalSetBusDataByOffset"
       ]
     },
-    "process_manipulation": {
-      "title": "Process and thread manipulation",
+    "process_control": {
+      "title": "Process control",
       "weight": 32,
-      "description": "Opens, terminates or alters other processes and their tokens from kernel mode.",
-      "rationale": "Used to terminate security products or to copy a privileged token onto an attacker-controlled process.",
+      "description": "Terminates, suspends or queues code into other processes from kernel mode.",
+      "rationale": "Exposed to user mode without access control, this lets an unprivileged caller stop or alter protected processes, including security software.",
       "apis": [
         "ZwTerminateProcess",
         "NtTerminateProcess",
+        "PsSuspendProcess",
+        "KeInsertQueueApc"
+      ]
+    },
+    "process_access": {
+      "title": "Process and token lookup",
+      "weight": 14,
+      "description": "Looks up or opens processes and queries their tokens or image names.",
+      "rationale": "Routine in legitimate drivers, which use it to identify their caller. Weighted low; it matters mainly alongside a stronger capability.",
+      "apis": [
         "ZwOpenProcess",
         "PsLookupProcessByProcessId",
         "PsGetProcessPeb",
         "ObOpenObjectByPointer",
         "PsReferencePrimaryToken",
         "SeLocateProcessImageName",
-        "ZwOpenProcessToken",
-        "PsSuspendProcess",
-        "PsTerminateSystemThread",
-        "KeInsertQueueApc"
+        "ZwOpenProcessToken"
       ]
     },
     "callback_tampering": {

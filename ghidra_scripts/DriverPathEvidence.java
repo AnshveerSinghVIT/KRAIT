@@ -184,12 +184,13 @@ public class DriverPathEvidence extends GhidraScript {
         FunctionManager fm = currentProgram.getFunctionManager();
         ReferenceManager rm = currentProgram.getReferenceManager();
 
-        // Setup functions (DriverEntry / AddDevice) are the ones that create a
-        // device or WDF queue. They register handlers by *storing* function
-        // addresses (DriverObject->MajorFunction[i] = Handler, or a WDF
-        // callback struct), so a handler shows up as a non-call reference to an
-        // internal function's entry point from inside the setup function. Calls
-        // made by the setup function are init-time code and are NOT entries.
+        // Setup code (DriverEntry / AddDevice) creates a device or WDF queue and
+        // registers handlers by *storing* function addresses
+        // (DriverObject->MajorFunction[i] = Handler, or a WDF callback struct).
+        // A handler therefore appears as a non-call reference to an internal
+        // function's entry point from inside a function that also calls a
+        // device-setup API. Calls the setup function makes are init-time code,
+        // not entries.
         Set<Address> dispatchApiAddrs = new HashSet<>();
         for (Map.Entry<Address, String> e : apiAt.entrySet()) {
             if (dispatchApis.contains(e.getValue().toLowerCase())) dispatchApiAddrs.add(e.getKey());
@@ -211,10 +212,9 @@ public class DriverPathEvidence extends GhidraScript {
             if (setsUpDevice) dispatch.addAll(pointerTargets);
         }
         dispatchResolved = !dispatch.isEmpty();
-        // No handler could be recovered (stripped, packed, or an unusual
-        // registration pattern). Do NOT guess: dangerous calls are still
-        // reported, but with from_dispatch=false so the engine does not treat
-        // them as user-reachable.
+        // No handler recovered (stripped, packed or unusual registration). Do
+        // NOT guess: dangerous calls are still reported, but with
+        // from_dispatch=false so the engine does not treat them as reachable.
         if (!dispatchResolved) dispatch.addAll(directCalls.keySet());
         return dispatch;
     }

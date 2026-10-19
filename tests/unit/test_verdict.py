@@ -62,10 +62,18 @@ def test_deterministic_exposed_only_is_inconclusive():
     assert v.verdict == "inconclusive"  # imports can't prove the path is unprotected
 
 
-def test_deterministic_unprotected_is_vulnerable():
-    a = _assessment()
+def test_deterministic_unprotected_hardware_primitive_is_vulnerable():
+    a = _assessment()  # physical_memory is a direct hardware primitive
     a["findings"][0]["tier"] = "unprotected"
     assert deterministic_verdict(a).verdict == "vulnerable"
+
+
+def test_deterministic_unprotected_non_hardware_is_inconclusive_review():
+    a = _assessment()
+    a["findings"][0]["category"] = "process_access"
+    a["findings"][0]["tier"] = "unprotected"
+    v = deterministic_verdict(a)
+    assert v.verdict == "inconclusive" and "Review" in v.rationale
 
 
 def test_deterministic_known_vulnerable_is_vulnerable():

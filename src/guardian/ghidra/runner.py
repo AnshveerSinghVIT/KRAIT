@@ -32,7 +32,7 @@ from typing import Optional
 from ..capabilities.catalog import Catalog, load_catalog
 from ..config import Config, get_config
 
-GHIDRA_STAGE_VERSION = "2"
+GHIDRA_STAGE_VERSION = "3"
 SCRIPT_NAME = "DriverPathEvidence.java"
 # Resolve the shipped scripts directory relative to the project root.
 SCRIPTS_DIR = Path(__file__).resolve().parents[3] / "ghidra_scripts"
@@ -116,15 +116,78 @@ def build_command(cfg: Config, binary: Path, project_dir: Path, config_path: Pat
     ]
 
 
-def _heap_env(cfg: Config) -> dict:
-    """Environment for analyzeHeadless with a bounded JVM heap.
-
-    Ghidra honours MAXMEM via its launch properties; setting it per-process
-    keeps a batch of workers inside the configured memory budget.
-    """
+def _run_env(cfg: Config) -> dict:
+    """Environment for analyzeHeadless with a bounded JVM heap."""
     env = dict(os.environ)
     env["MAXMEM"] = f"{cfg.ghidra.per_worker_heap_gb}G"
     return env
+
+
+def _bundle_cache_dir() -> Optional[Path]:
+    """Ghidra's compiled-script OSGi bundle cache, if it can be located.
+
+    Ghidra compiles a .java script into an OSGi bundle cached under the user
+    settings directory, keyed by the script's path. After the script source is
+    edited, that cache can go stale and fail every later run with
+    ``ClassNotFoundException: <Script> not found``. Clearing it once forces a
+    clean recompile. The settings dir is
+    ``%APPDATA%/ghidra/<ver>`` on Windows and ``~/.config/ghidra/<ver>``
+    elsewhere; both are checked.
+    """
+    roots = []
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        roots.append(Path(appdata) / "ghidra")
+    roots.append(Path.home() / ".config" / "ghidra")
+    roots.append(Path.home() / ".ghidra")
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for settings in sorted(root.glob("*ghidra_*"), reverse=True):
+            cache = settings / "osgi" / "compiled-bundles"
+            if cache.is_dir():
+                return cache
+    return None
+
+
+def clear_bundle_cache() -> Optional[Path]:
+    """Delete the stale compiled-script bundle cache. Returns the path cleared."""
+    import shutil
+
+    cache = _bundle_cache_dir()
+    if cache is not None:
+        shutil.rmtree(cache, ignore_errors=True)
+    return cache
+
+
+_bundle_checked = False
+
+
+def _ensure_fresh_bundle() -> None:
+    """Clear Ghidra's compiled-script cache once per process if the script changed.
+
+    Keyed by a content hash of the shipped script, stamped beside the cache, so
+    an edit to DriverPathEvidence.java triggers exactly one recompile instead of
+    failing silently on a stale bundle or recompiling on every run.
+    """
+    global _bundle_checked
+    if _bundle_checked:
+        return
+    _bundle_checked = True
+    cache = _bundle_cache_dir()
+    if cache is None:
+        return
+    try:
+        import hashlib
+        sha = hashlib.sha256((SCRIPTS_DIR / SCRIPT_NAME).read_bytes()).hexdigest()[:16]
+        stamp = cache.parent / ".guardian_script_sha"
+        if stamp.exists() and stamp.read_text(encoding="utf-8").strip() == sha:
+            return
+        clear_bundle_cache()
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(sha, encoding="utf-8")
+    except OSError:
+        pass
 
 
 def parse_results(output_path: Path, catalog: Optional[Catalog] = None) -> tuple[list, list]:
@@ -174,6 +237,7 @@ def analyze(binary: Path, cfg: Optional[Config] = None,
         res.reason = f"analysis script missing: {SCRIPTS_DIR / SCRIPT_NAME}"
         return res
     res.available = True
+    _ensure_fresh_bundle()
     binary = Path(binary)
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="guardian_ghidra_") as tmp:
@@ -186,7 +250,8 @@ def analyze(binary: Path, cfg: Optional[Config] = None,
         cmd = build_command(cfg, binary, project_dir, config_path, output_path)
         timeout = cfg.ghidra.analysis_timeout_s + 120  # wall-clock guard beyond Ghidra's own
         try:
-            proc = runner(cmd, env=_heap_env(cfg), capture_output=True, text=True, timeout=timeout)
+            proc = runner(cmd, env=_run_env(cfg),
+                          capture_output=True, text=True, timeout=timeout)
             res.returncode = proc.returncode
             res.stdout_tail = (proc.stdout or "")[-2000:]
         except subprocess.TimeoutExpired:

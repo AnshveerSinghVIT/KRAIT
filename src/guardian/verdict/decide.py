@@ -17,7 +17,21 @@ from .prompt import build_messages
 from .providers import Provider, ProviderError, build_provider
 from .validator import validate
 
-VERDICT_VERSION = "1"
+VERDICT_VERSION = "2"
+
+# Capabilities whose exposure to user mode is almost definitionally the bug:
+# direct physical memory / hardware register / port / firmware access has no
+# legitimate reason to be reachable by an unprivileged caller, so an
+# unprotected path to one is a confident deterministic "vulnerable". Other
+# capabilities (process, registry, file, module, cross-process memory) are
+# routinely reached behind checks the catalog cannot see by API name
+# (inline comparisons, IRP minor codes, IoGetRequestorProcess), so an
+# unprotected path to one is only "inconclusive, review" here and left to the
+# LLM or an analyst to decide.
+HARDWARE_PRIMITIVES = frozenset({
+    "physical_memory", "model_specific_registers", "io_port_access",
+    "firmware_access", "pci_config",
+})
 
 
 @dataclass
@@ -47,13 +61,18 @@ def _has_tier(assessment: dict, tier: str) -> bool:
     return any(f.get("tier") == tier for f in assessment.get("findings", []))
 
 
+def _tier_categories(assessment: dict, tier: str) -> set:
+    return {f.get("category") for f in assessment.get("findings", []) if f.get("tier") == tier}
+
+
 def deterministic_verdict(assessment: dict) -> Verdict:
     """Decide from engine evidence alone, conservatively.
 
     Static evidence can escalate to 'vulnerable' only with authoritative
-    (known-vulnerable) or code-path (unprotected) evidence; otherwise an
-    exposed capability is 'inconclusive' because imports cannot prove the
-    absence of a check.
+    (known-vulnerable) evidence, or an unprotected code-path to a direct
+    hardware/memory primitive. Other unprotected paths become 'inconclusive,
+    review' because legitimate drivers reach those capabilities behind checks
+    the catalog cannot recognise by API name.
     """
     band = assessment.get("risk_band", "info")
     if not assessment.get("is_driver"):
@@ -62,12 +81,20 @@ def deterministic_verdict(assessment: dict) -> Verdict:
     if _has_tier(assessment, "known_vulnerable"):
         return Verdict("vulnerable", 0.95, "deterministic",
                        "A reviewed detection rule identifies this as a known-vulnerable driver.")
-    if _has_tier(assessment, "unprotected"):
+    unprotected = _tier_categories(assessment, "unprotected")
+    hardware = sorted(unprotected & HARDWARE_PRIMITIVES)
+    if hardware:
         return Verdict("vulnerable", 0.8, "deterministic",
-                       "A dangerous capability is reachable from the dispatch path with no "
-                       "access-control or input-validation check found on that path.")
-    if _has_tier(assessment, "reachable"):
+                       f"A direct hardware/memory primitive ({', '.join(hardware)}) is reachable "
+                       "from the dispatch path with no access-control check found on that path, "
+                       "which an unprivileged caller should never be able to reach.")
+    if unprotected:
         return Verdict("inconclusive", 0.6, "deterministic",
+                       f"A dangerous capability ({', '.join(sorted(unprotected))}) is reachable "
+                       "from the dispatch path with no catalogued check on it, but legitimate "
+                       "drivers reach this behind checks the analysis cannot see by name. Review.")
+    if _has_tier(assessment, "reachable"):
+        return Verdict("inconclusive", 0.5, "deterministic",
                        "A dangerous capability is reachable from the dispatch path; protection "
                        "on the path was detected, so manual confirmation is advised.")
     if not assessment.get("findings"):
