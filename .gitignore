@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Guardian runtime artifacts (kept outside the tracked tree)
+work/
+runs/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+logs/
+*.log
+
+# Tools / models (installed out-of-tree)
+tools/
+models/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# OS / editor
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/
+
+# Samples (authorized test drivers are not committed)
+samples/
+benchmarks/corpus/
+
+# Secrets
+.env
+.env.*
+!.env.example
