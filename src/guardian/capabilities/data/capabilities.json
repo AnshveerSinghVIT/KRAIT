@@ -1,0 +1,207 @@
+{
+  "version": "2",
+  "_comment": "Triage signatures for Windows kernel drivers. Presence of an API is an observed capability only. The finding engine requires a reachable dispatch path AND absent access control before raising severity. Categories follow the public vulnerable-driver literature (LOLDrivers, Microsoft driver block list rationale).",
+  "categories": {
+    "physical_memory": {
+      "title": "Physical memory access",
+      "weight": 40,
+      "description": "Maps or manipulates physical memory outside the driver's own allocations.",
+      "rationale": "A driver exposing unrestricted physical mapping to user mode lets any caller read or modify kernel structures. This is the most common primitive in published vulnerable-driver reports.",
+      "apis": [
+        "MmMapIoSpace",
+        "MmMapIoSpaceEx",
+        "MmUnmapIoSpace",
+        "MmGetPhysicalAddress",
+        "MmAllocateContiguousMemory",
+        "MmAllocateContiguousMemorySpecifyCache",
+        "MmGetVirtualForPhysical",
+        "ZwMapViewOfSection",
+        "NtMapViewOfSection",
+        "MmCopyMemory"
+      ]
+    },
+    "arbitrary_memory_rw": {
+      "title": "Cross-process or arbitrary memory read/write",
+      "weight": 38,
+      "description": "Reads or writes memory belonging to another process or to kernel space.",
+      "rationale": "Combined with a user-supplied address, this yields arbitrary kernel read/write and therefore privilege escalation.",
+      "apis": [
+        "MmCopyVirtualMemory",
+        "KeStackAttachProcess",
+        "KeUnstackDetachProcess",
+        "ZwReadVirtualMemory",
+        "ZwWriteVirtualMemory",
+        "NtReadVirtualMemory",
+        "NtWriteVirtualMemory",
+        "ZwAllocateVirtualMemory"
+      ]
+    },
+    "model_specific_registers": {
+      "title": "Model-specific register access",
+      "weight": 35,
+      "description": "Reads or writes CPU model-specific registers.",
+      "rationale": "Writing MSRs such as the syscall entry point redirects kernel control flow. Read access alone leaks kernel addresses usable to defeat KASLR.",
+      "apis": [
+        "__readmsr",
+        "__writemsr",
+        "ReadMsr",
+        "WriteMsr"
+      ]
+    },
+    "io_port_access": {
+      "title": "Direct I/O port access",
+      "weight": 30,
+      "description": "Reads or writes hardware I/O ports directly.",
+      "rationale": "Unrestricted port access reaches firmware, embedded controllers and storage, bypassing OS-level protections.",
+      "apis": [
+        "READ_PORT_UCHAR",
+        "READ_PORT_USHORT",
+        "READ_PORT_ULONG",
+        "WRITE_PORT_UCHAR",
+        "WRITE_PORT_USHORT",
+        "WRITE_PORT_ULONG",
+        "READ_PORT_BUFFER_UCHAR",
+        "WRITE_PORT_BUFFER_UCHAR",
+        "__inbyte",
+        "__outbyte",
+        "HalGetBusDataByOffset",
+        "HalSetBusDataByOffset"
+      ]
+    },
+    "process_manipulation": {
+      "title": "Process and thread manipulation",
+      "weight": 32,
+      "description": "Opens, terminates or alters other processes and their tokens from kernel mode.",
+      "rationale": "Used to terminate security products or to copy a privileged token onto an attacker-controlled process.",
+      "apis": [
+        "ZwTerminateProcess",
+        "NtTerminateProcess",
+        "ZwOpenProcess",
+        "PsLookupProcessByProcessId",
+        "PsGetProcessPeb",
+        "ObOpenObjectByPointer",
+        "PsReferencePrimaryToken",
+        "SeLocateProcessImageName",
+        "ZwOpenProcessToken",
+        "PsSuspendProcess",
+        "PsTerminateSystemThread",
+        "KeInsertQueueApc"
+      ]
+    },
+    "callback_tampering": {
+      "title": "Kernel callback and notification tampering",
+      "weight": 34,
+      "description": "Registers, removes or modifies kernel notification callbacks.",
+      "rationale": "Removing process, thread, image-load or registry callbacks disables the telemetry that endpoint security depends on.",
+      "apis": [
+        "PsSetCreateProcessNotifyRoutine",
+        "PsSetCreateProcessNotifyRoutineEx",
+        "PsRemoveCreateThreadNotifyRoutine",
+        "PsRemoveLoadImageNotifyRoutine",
+        "CmUnRegisterCallback",
+        "ObUnRegisterCallbacks",
+        "ObRegisterCallbacks",
+        "PsSetLoadImageNotifyRoutine",
+        "FltUnregisterFilter"
+      ]
+    },
+    "module_loading": {
+      "title": "Driver and module loading",
+      "weight": 30,
+      "description": "Loads additional kernel modules or maps images into kernel space.",
+      "rationale": "A driver that loads arbitrary images on request is a direct route to running unsigned kernel code.",
+      "apis": [
+        "ZwLoadDriver",
+        "NtLoadDriver",
+        "ZwSetSystemInformation",
+        "MmLoadSystemImage",
+        "IoCreateDriver",
+        "ZwUnloadDriver"
+      ]
+    },
+    "registry_access": {
+      "title": "Privileged registry access",
+      "weight": 18,
+      "description": "Creates, modifies or deletes registry keys from kernel mode.",
+      "rationale": "Bypasses user-mode ACL checks; used for persistence and for disabling protections.",
+      "apis": [
+        "ZwCreateKey",
+        "ZwSetValueKey",
+        "ZwDeleteKey",
+        "ZwDeleteValueKey",
+        "RtlWriteRegistryValue"
+      ]
+    },
+    "file_access": {
+      "title": "Privileged file access",
+      "weight": 18,
+      "description": "Creates, writes or deletes files from kernel mode.",
+      "rationale": "Kernel-mode file operations bypass file ACLs and many monitoring hooks.",
+      "apis": [
+        "ZwCreateFile",
+        "ZwWriteFile",
+        "ZwDeleteFile",
+        "ZwSetInformationFile",
+        "IoCreateFile"
+      ]
+    },
+    "firmware_access": {
+      "title": "Firmware and SMBIOS access",
+      "weight": 28,
+      "description": "Reads or writes firmware variables and platform tables.",
+      "rationale": "Firmware-level writes can survive reinstallation of the operating system.",
+      "apis": [
+        "ExGetFirmwareEnvironmentVariable",
+        "ExSetFirmwareEnvironmentVariable",
+        "HalEnumerateEnvironmentVariablesEx",
+        "ZwEnumerateSystemEnvironmentValuesEx"
+      ]
+    },
+    "pci_config": {
+      "title": "PCI configuration space access",
+      "weight": 24,
+      "description": "Reads or writes PCI device configuration space.",
+      "rationale": "Permits device remapping and DMA reconfiguration from user mode if exposed.",
+      "apis": [
+        "HalGetBusData",
+        "HalSetBusData",
+        "HalGetBusDataByOffset",
+        "HalSetBusDataByOffset"
+      ]
+    }
+  },
+  "protections": {
+    "secure_device_creation": [
+      "IoCreateDeviceSecure",
+      "WdmlibIoCreateDeviceSecure"
+    ],
+    "input_probing": [
+      "ProbeForRead",
+      "ProbeForWrite",
+      "MmProbeAndLockPages"
+    ],
+    "privilege_check": [
+      "SeSinglePrivilegeCheck",
+      "SePrivilegeCheck",
+      "SeAccessCheck",
+      "RtlValidRelativeSecurityDescriptor",
+      "SeTokenIsAdmin"
+    ],
+    "caller_mode_check": [
+      "ExGetPreviousMode",
+      "KeGetPreviousMode"
+    ],
+    "buffer_validation": [
+      "RtlULongAdd",
+      "RtlSizeTAdd",
+      "RtlULongMult"
+    ]
+  },
+  "caller_context": [
+    "IoCreateDevice",
+    "IoCreateSymbolicLink",
+    "WdfDeviceCreate",
+    "IoCreateDeviceSecure",
+    "IoRegisterDeviceInterface"
+  ]
+}

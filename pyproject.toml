@@ -32,3 +32,6 @@ where = ["src"]
 pythonpath = ["src"]
 testpaths = ["tests"]
 timeout = 300
+
+[tool.setuptools.package-data]
+guardian = ["capabilities/data/*.json"]
