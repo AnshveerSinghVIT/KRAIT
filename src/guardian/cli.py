@@ -1,0 +1,128 @@
+"""Command-line interface for Driver Guardian."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from .config import Config
+from .pipeline import run_and_report
+from .reporting import build_report, write_reports
+from .storage import Store
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="guardian",
+        description="Recursively inventory Windows-driver packages and statically assess discovered PE files.",
+    )
+    parser.add_argument("--work-dir", type=Path, help="runtime directory (default: project work directory)")
+    parser.add_argument("--database", type=Path, help="SQLite manifest path (default: <work-dir>/guardian.sqlite)")
+    parser.add_argument("--version", action="version", version="driver-guardian 0.1.0")
+    commands = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    scan = commands.add_parser("scan", help="scan a file or directory and write reports")
+    scan.add_argument("input", type=Path, help="file or directory to scan")
+    scan.add_argument("--mode", default="fast", help="recorded scan mode (default: fast)")
+    scan.add_argument("--output", type=Path, help="report directory (default: <work-dir>/reports)")
+
+    report = commands.add_parser("report", help="write fresh reports for an existing job")
+    report.add_argument("job_id", help="job identifier printed by the scan command")
+    report.add_argument("--output", type=Path, help="report directory (default: <work-dir>/reports)")
+
+    jobs = commands.add_parser("jobs", help="list recent jobs as JSON")
+    jobs.add_argument("--limit", type=int, default=20, help="maximum number of jobs (default: 20)")
+
+    commands.add_parser("config", help="show the resolved runtime configuration as JSON")
+    return parser
+
+
+def _config(args: argparse.Namespace) -> Config:
+    work_dir = args.work_dir.resolve() if args.work_dir else None
+    database = args.database.resolve() if args.database else None
+    if work_dir is None:
+        return Config(db_path=database)
+    return Config(work_dir=work_dir, db_path=database)
+
+
+def _report_dir(cfg: Config, supplied: Path | None) -> Path:
+    return supplied.resolve() if supplied else cfg.work_dir / "reports"
+
+
+def _scan(args: argparse.Namespace, cfg: Config) -> int:
+    source = args.input.resolve()
+    if not source.exists():
+        raise FileNotFoundError(f"scan input does not exist: {source}")
+    report_dir = _report_dir(cfg, args.output)
+    store = Store(cfg.db_path)
+    try:
+        job_id, report, paths = run_and_report(
+            source,
+            report_dir,
+            mode=args.mode,
+            store=store,
+            cfg=cfg,
+            progress=lambda message: print(message, file=sys.stderr),
+        )
+    finally:
+        store.close()
+    print(f"Scan complete: {job_id}")
+    print(f"Artifacts: {report['summary']['artifacts']}")
+    print(f"JSON report: {paths['json']}")
+    print(f"Markdown report: {paths['markdown']}")
+    return 0
+
+
+def _report(args: argparse.Namespace, cfg: Config) -> int:
+    store = Store(cfg.db_path)
+    try:
+        report = build_report(store, args.job_id)
+        paths = write_reports(report, _report_dir(cfg, args.output))
+    finally:
+        store.close()
+    print(f"JSON report: {paths['json']}")
+    print(f"Markdown report: {paths['markdown']}")
+    return 0
+
+
+def _jobs(args: argparse.Namespace, cfg: Config) -> int:
+    if args.limit < 1:
+        raise ValueError("--limit must be at least 1")
+    store = Store(cfg.db_path)
+    try:
+        print(json.dumps(store.list_jobs(limit=args.limit), indent=2, sort_keys=True))
+    finally:
+        store.close()
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the CLI and return a process-compatible exit status."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command is None:
+        parser.print_help(sys.stderr)
+        return 2
+
+    try:
+        cfg = _config(args)
+        if args.command == "scan":
+            return _scan(args, cfg)
+        if args.command == "report":
+            return _report(args, cfg)
+        if args.command == "jobs":
+            return _jobs(args, cfg)
+        if args.command == "config":
+            print(json.dumps(cfg.summary(), indent=2, sort_keys=True))
+            return 0
+    except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+        print(f"guardian: error: {exc}", file=sys.stderr)
+        return 1
+    parser.error(f"unknown command: {args.command}")
+    return 2  # pragma: no cover - argparse exits above
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

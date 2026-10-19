@@ -158,7 +158,10 @@ def test_sevenzip_recovers_what_it_can_from_a_corrupt_archive(tmp_path, cfg, pe_
     """Damaged data is salvaged where possible, but the damage is reported."""
     good = make_zip(tmp_path / "g.zip", {"a.sys": pe_bytes(1)}).read_bytes()
     src = tmp_path / "broken.zip"
-    src.write_bytes(good[:30] + os.urandom(80))
+    # Seeded, not os.urandom: some random tails made 7-Zip fail to open the
+    # archive at all instead of salvaging, which made this test flaky.
+    import random
+    src.write_bytes(good[:30] + random.Random(1234).randbytes(80))
     res = run(SEVENZIP, src, tmp_path / "out", cfg)
     assert res.errors and res.partial
     assert res.tool_exit_code not in (0, None)
