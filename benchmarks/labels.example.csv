@@ -1,0 +1,8 @@
+key,label
+# One row per driver. key = SHA-256 (preferred) or file name; label = vulnerable | benign.
+# Copy to benchmarks/labels.csv, put samples in benchmarks/corpus/ (gitignored), then run:
+#   guardian benchmark benchmarks/corpus --labels benchmarks/labels.csv --mode deep
+# Example rows (replace with your own samples):
+# 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef,vulnerable
+# some_vendor_driver.sys,vulnerable
+# 1394ohci.sys,benign

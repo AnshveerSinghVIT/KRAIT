@@ -18,13 +18,28 @@ from ..storage import Store
 REPORT_VERSION = "1"
 BAND_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
-LIMITATIONS = [
-    "Static analysis only: findings are derived from imports, strings and headers.",
-    "Static tiers stop at 'exposed'. A finding is marked 'reachable' or 'unprotected' "
-    "only with code-level path evidence, which this report does not yet include.",
+COMMON_LIMITATIONS = [
     "Dynamically resolved APIs (looked up at runtime) are not visible in the import table.",
     "No analyzed binary was loaded or executed.",
 ]
+STATIC_LIMITATIONS = [
+    "Static analysis only: findings are derived from imports, strings, headers and YARA rules.",
+    "Static tiers stop at 'exposed'. A finding is marked 'reachable' or 'unprotected' only "
+    "with code-level path evidence; run a deep scan (Ghidra) to obtain it.",
+]
+DEEP_LIMITATIONS = [
+    "Deep scan: Ghidra call-graph analysis over-approximates dispatch entry points and "
+    "records checks by API call, not by data flow, so a check that guards a different "
+    "branch can still be counted as present on the path.",
+    "Drivers Ghidra could not analyse fall back to their static tiers.",
+]
+# Kept for callers that imported the old constant.
+LIMITATIONS = STATIC_LIMITATIONS + COMMON_LIMITATIONS
+
+
+def limitations_for(job: dict) -> list:
+    deep = bool(((job.get("stats") or {}).get("analysis") or {}).get("deep"))
+    return (DEEP_LIMITATIONS if deep else STATIC_LIMITATIONS) + COMMON_LIMITATIONS
 
 
 def _timestamp(value: float | None) -> str | None:
@@ -201,7 +216,7 @@ def build_report(store: Store, job_id: str) -> dict:
         },
         "driver_assessments": candidates,
         "artifacts": records,
-        "limitations": LIMITATIONS,
+        "limitations": limitations_for(job),
     }
 
 

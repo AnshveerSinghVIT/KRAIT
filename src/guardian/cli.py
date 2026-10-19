@@ -39,6 +39,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser("config", help="show the resolved runtime configuration as JSON")
 
+    bench = commands.add_parser("benchmark", help="scan a labelled corpus and score the verdicts")
+    bench.add_argument("corpus", type=Path, help="directory of samples to scan")
+    bench.add_argument("--labels", type=Path, required=True,
+                       help="CSV of key,label (key = SHA-256 or file name; label = vulnerable|benign)")
+    bench.add_argument("--mode", default="fast", choices=["fast", "deep"])
+    bench.add_argument("--unlabelled-as", choices=["benign"], default=None,
+                       help="treat drivers missing from the labels file as benign "
+                            "(e.g. a System32 baseline); default: skip them")
+    bench.add_argument("--output", type=Path, help="results directory (default: <work-dir>/benchmarks)")
+
     serve = commands.add_parser("serve", help="run the FastAPI backend (and UI if built)")
     serve.add_argument("--host", default="127.0.0.1", help="bind host (default: 127.0.0.1)")
     serve.add_argument("--port", type=int, default=8077, help="bind port (default: 8077)")
@@ -93,6 +103,28 @@ def _report(args: argparse.Namespace, cfg: Config) -> int:
     return 0
 
 
+def _benchmark(args: argparse.Namespace, cfg: Config) -> int:
+    from .benchmark import run_benchmark
+
+    corpus = args.corpus.resolve()
+    if not corpus.exists():
+        raise FileNotFoundError(f"corpus does not exist: {corpus}")
+    labels = args.labels.resolve()
+    if not labels.is_file():
+        raise FileNotFoundError(f"labels file does not exist: {labels}")
+    out = args.output.resolve() if args.output else cfg.work_dir / "benchmarks"
+    res, paths = run_benchmark(corpus, labels, out, mode=args.mode,
+                               default_label=args.unlabelled_as, cfg=cfg,
+                               progress=lambda m: print(m, file=sys.stderr))
+    s, l = res.strict, res.lenient
+    print(f"Scored {res.labelled} labelled drivers ({res.inconclusive} inconclusive)")
+    print(f"Strict : precision={s.precision} recall={s.recall} f1={s.f1} accuracy={s.accuracy}")
+    print(f"Lenient: precision={l.precision} recall={l.recall} f1={l.f1} accuracy={l.accuracy}")
+    print(f"JSON: {paths['json']}")
+    print(f"Markdown: {paths['markdown']}")
+    return 0
+
+
 def _serve(args: argparse.Namespace, cfg: Config) -> int:
     import uvicorn
 
@@ -136,6 +168,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _jobs(args, cfg)
         if args.command == "serve":
             return _serve(args, cfg)
+        if args.command == "benchmark":
+            return _benchmark(args, cfg)
         if args.command == "config":
             print(json.dumps(cfg.summary(), indent=2, sort_keys=True))
             return 0
