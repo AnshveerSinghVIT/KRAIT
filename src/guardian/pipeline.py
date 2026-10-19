@@ -11,25 +11,52 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .capabilities import ENGINE_VERSION, INSPECT_VERSION, assess, inspect, load_catalog
+from .capabilities.engine import apply_path_evidence
 from .config import Config, get_config
 from .discovery import DiscoveryEngine
+from .ghidra import GHIDRA_STAGE_VERSION
 from .storage import Store
 from .yara_scan import YARA_SCAN_VERSION, YaraScanner
 
 PIPELINE_VERSION = "2"
 ANALYZE_RELEVANCE = ("driver", "efi_driver", "pe")
+DEEP_RELEVANCE = ("driver", "efi_driver")  # code-path analysis only for drivers
 
 
 def static_cache_key(cfg: Optional[Config] = None,
-                     scanner: Optional[YaraScanner] = None) -> str:
+                     scanner: Optional[YaraScanner] = None, deep: bool = False) -> str:
     cfg = cfg or get_config()
     scanner = scanner or YaraScanner(cfg.yara_rules_dir)
-    return (f"pipe{PIPELINE_VERSION}-insp{INSPECT_VERSION}-eng{ENGINE_VERSION}"
-            f"-cat{load_catalog().version}-yara{YARA_SCAN_VERSION}.{scanner.fingerprint()}")
+    key = (f"pipe{PIPELINE_VERSION}-insp{INSPECT_VERSION}-eng{ENGINE_VERSION}"
+           f"-cat{load_catalog().version}-yara{YARA_SCAN_VERSION}.{scanner.fingerprint()}")
+    if deep:
+        key += f"-ghidra{GHIDRA_STAGE_VERSION}"
+    return key
+
+
+def _ghidra_evidence(store: Store, path: Path, sha256: str, cfg: Config) -> Optional[dict]:
+    """Return cached-or-fresh Ghidra path evidence for one driver, or None.
+
+    Ghidra is expensive, so raw evidence is cached under its own stage keyed by
+    the script/catalog version and reused across scans and across the static
+    cache key. A Ghidra failure returns None and is recorded, never raised.
+    """
+    from .ghidra import analyze  # lazy: avoids importing subprocess machinery in fast scans
+    gkey = f"ghidra{GHIDRA_STAGE_VERSION}-cat{load_catalog().version}"
+    cached = store.get_analysis(sha256, "ghidra", gkey)
+    if cached and cached["status"] == "ok":
+        return cached["result"]
+    t0 = time.monotonic()
+    g = analyze(path, cfg)
+    store.put_analysis(sha256, "ghidra", gkey, "ok" if g.ok else "error",
+                       g.as_dict(), error=g.reason if not g.ok else None,
+                       duration=time.monotonic() - t0)
+    return g.as_dict() if g.ok else None
 
 
 def _analyze_one(store: Store, art: dict, key: str,
-                 scanner: Optional[YaraScanner] = None) -> tuple[dict, bool]:
+                 scanner: Optional[YaraScanner] = None,
+                 cfg: Optional[Config] = None, deep: bool = False) -> tuple[dict, bool]:
     """Return (result, cache_hit) for one artifact's content."""
     cached = store.get_analysis(art["sha256"], "static", key)
     if cached and cached["status"] == "ok":
@@ -43,8 +70,14 @@ def _analyze_one(store: Store, art: dict, key: str,
                    known_vulnerable=bool(yr and yr.known_vulnerable),
                    yara_matches=yr.match_names() if yr else None,
                    known_vulnerable_rules=yr.authoritative_rules if yr else None)
+        ghidra_result = None
+        if deep and cfg is not None and cfg.ghidra.available \
+                and insp.ok and art["relevance"] in DEEP_RELEVANCE:
+            ghidra_result = _ghidra_evidence(store, path, art["sha256"], cfg)
+            if ghidra_result and ghidra_result.get("paths"):
+                apply_path_evidence(a, ghidra_result["paths"])
         result = {"inspection": insp.as_dict(), "assessment": a.as_dict(),
-                  "yara": yr.as_dict() if yr else None}
+                  "yara": yr.as_dict() if yr else None, "ghidra": ghidra_result}
         store.put_analysis(art["sha256"], "static", key, "ok", result,
                            duration=time.monotonic() - t0)
         return result, False
@@ -75,18 +108,24 @@ def run_scan(input_path: str | Path, mode: str = "fast", store: Optional[Store] 
         say(f"discovered {stats.discovered} artifacts ({stats.unique} unique, "
             f"{stats.drivers} drivers)")
 
-        store.update_job(jid, stage="static_analysis", stats={"discovery": stats.as_dict()})
+        deep = mode == "deep"
+        if deep and not cfg.ghidra.available:
+            deep = False
+            store.event(jid, "ghidra", "deep mode requested but Ghidra is not available; "
+                        "running static analysis only", "warning")
+        store.update_job(jid, stage="deep_analysis" if deep else "static_analysis",
+                         stats={"discovery": stats.as_dict()})
         scanner = YaraScanner(cfg.yara_rules_dir)
         if not scanner.available:
             store.event(jid, "yara", f"YARA disabled: {scanner.reason}", "warning")
-        key = static_cache_key(cfg, scanner)
+        key = static_cache_key(cfg, scanner, deep=deep)
         targets = [a for a in store.artifacts_for_job(jid)
                    if a["relevance"] in ANALYZE_RELEVANCE and a["sha256"]
                    and not a["duplicate_of"]]
         hits = errors = 0
         for n, art in enumerate(targets, 1):
             try:
-                _, hit = _analyze_one(store, art, key, scanner)
+                _, hit = _analyze_one(store, art, key, scanner, cfg, deep)
                 hits += hit
                 store.update_artifact(art["id"], status="analyzed")
             except Exception as e:
@@ -96,7 +135,7 @@ def run_scan(input_path: str | Path, mode: str = "fast", store: Optional[Store] 
             if n % 50 == 0:
                 say(f"analyzed {n}/{len(targets)}")
         analysis = {"analyzed": len(targets), "cache_hits": hits, "errors": errors,
-                    "cache_key": key}
+                    "cache_key": key, "deep": deep}
         say(f"analyzed {len(targets)} unique binaries ({hits} from cache, {errors} errors)")
         store.update_job(jid, status="completed", stage="done",
                          stats={"discovery": stats.as_dict(), "analysis": analysis,

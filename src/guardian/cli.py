@@ -25,7 +25,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     scan = commands.add_parser("scan", help="scan a file or directory and write reports")
     scan.add_argument("input", type=Path, help="file or directory to scan")
-    scan.add_argument("--mode", default="fast", help="recorded scan mode (default: fast)")
+    scan.add_argument("--mode", default="fast", choices=["fast", "deep"],
+                      help="fast: static analysis only; deep: also run Ghidra code-path "
+                           "analysis on drivers when Ghidra is available (default: fast)")
     scan.add_argument("--output", type=Path, help="report directory (default: <work-dir>/reports)")
 
     report = commands.add_parser("report", help="write fresh reports for an existing job")

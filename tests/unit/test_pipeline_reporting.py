@@ -84,6 +84,44 @@ def test_accepted_yara_rule_escalates_to_known_vulnerable(tmp_path, pe_bytes):
     assert "yara" in report["static_cache_key"]
 
 
+def test_deep_mode_runs_ghidra_stage_and_caches_evidence(store, cfg, tmp_path, pe_bytes, monkeypatch):
+    import guardian.ghidra as ghidra_pkg
+    from guardian.config import GhidraConfig
+    from guardian.ghidra.runner import GhidraResult
+
+    # Pretend Ghidra is installed, and stub the analysis itself.
+    headless = tmp_path / "support" / "analyzeHeadless.bat"
+    headless.parent.mkdir(parents=True, exist_ok=True)
+    headless.write_text("echo")
+    cfg.ghidra = GhidraConfig(home=tmp_path, headless=headless)
+
+    calls = {"n": 0}
+
+    def fake_analyze(binary, config=None, catalog=None, runner=None):
+        calls["n"] += 1
+        return GhidraResult(ok=True, available=True,
+                            dispatch_routines=["DispatchDeviceControl"],
+                            paths=[{"category": "physical_memory", "api": "MmMapIoSpace",
+                                    "function": "DispatchDeviceControl", "call_site": "0x1",
+                                    "from_dispatch": True, "checks": [], "depth": 0}])
+
+    monkeypatch.setattr(ghidra_pkg, "analyze", fake_analyze)
+
+    source = tmp_path / "driver.sys"
+    source.write_bytes(pe_bytes(subsystem=1))
+    job = run_scan(source, mode="deep", store=store, cfg=cfg)
+
+    stats = store.get_job(job)["stats"]["analysis"]
+    assert stats["deep"] is True and "ghidra" in stats["cache_key"]
+    assert calls["n"] == 1
+    # raw Ghidra evidence is cached under its own stage for reuse
+    sha = store.artifacts_for_job(job)[0]["sha256"]
+    assert store.latest_analysis(sha, "ghidra")["result"]["paths"]
+
+    report = build_report(store, job)
+    assert report["driver_assessments"][0]["analysis_status"] == "ok"
+
+
 def test_report_rejects_unknown_job_and_scan_rejects_missing_input(store, cfg, tmp_path):
     with pytest.raises(KeyError, match="no such job"):
         build_report(store, "does-not-exist")
