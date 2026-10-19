@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ..config import Config, get_config
-from ..reporting import build_report, render_markdown
+from ..reporting import build_report, job_outcome, render_markdown
 from ..storage import Store
 from .service import JobRunner
 
@@ -75,7 +75,11 @@ def create_app(cfg: Optional[Config] = None, *, serve_frontend: bool = True) -> 
 
     @app.get("/api/jobs")
     def jobs(limit: int = 50, s: Store = Depends(store)) -> list:
-        return s.list_jobs(limit=max(1, min(limit, 200)))
+        rows = s.list_jobs(limit=max(1, min(limit, 200)))
+        for j in rows:
+            # Outcome lets the UI tell apart scans of the same input at a glance.
+            j["outcome"] = job_outcome(s, j) if j["status"] == "completed" else None
+        return rows
 
     @app.post("/api/scan", response_model=ScanResponse)
     def scan(req: ScanRequest) -> ScanResponse:

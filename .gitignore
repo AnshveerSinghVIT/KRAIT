@@ -42,3 +42,9 @@ benchmarks/corpus/
 
 # Local benchmark labels (reference machine-specific corpus)
 benchmarks/labels.local.csv
+
+# Driver samples must never be committed. Keep them in samples/ or
+# benchmarks/corpus/ (both ignored); these catch strays dropped elsewhere.
+*.sys
+*.bin
+*.cat

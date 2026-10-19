@@ -6,10 +6,27 @@ const VERDICT_LABEL = {
   not_vulnerable: "Not vulnerable",
   inconclusive: "Inconclusive",
 };
+// Table order: verdicts that need attention first.
+const VERDICT_RANK = { vulnerable: 0, inconclusive: 1, not_vulnerable: 2 };
+const EVIDENCE_PREVIEW = 5;
 
 function fmtTime(seconds) {
   if (!seconds) return "";
-  return new Date(seconds * 1000).toLocaleString();
+  return new Date(seconds * 1000).toLocaleString(undefined, {
+    day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+  });
+}
+
+// Selection lives in the URL hash (#/job/<id>/driver/<id>) so a reload or the
+// back button keeps your place.
+function readHash() {
+  const m = window.location.hash.match(/^#\/job\/([^/]+)(?:\/driver\/([^/]+))?/);
+  return { job: m ? m[1] : null, driver: m && m[2] ? m[2] : null };
+}
+
+function writeHash(job, driver) {
+  const next = job ? `#/job/${job}${driver ? `/driver/${driver}` : ""}` : "#/";
+  if (window.location.hash !== next) window.location.hash = next;
 }
 
 function Badge({ kind, children }) {
@@ -17,6 +34,40 @@ function Badge({ kind, children }) {
 }
 
 /* ---- sidebar ------------------------------------------------------ */
+
+function DropZone({ file, onFile }) {
+  const [over, setOver] = useState(false);
+  const input = useRef(null);
+  return (
+    <div
+      className={`dropzone${over ? " over" : ""}${file ? " has-file" : ""}`}
+      role="button"
+      tabIndex={0}
+      onClick={() => input.current?.click()}
+      onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && input.current?.click()}
+      onDragOver={(e) => { e.preventDefault(); setOver(true); }}
+      onDragLeave={() => setOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setOver(false);
+        if (e.dataTransfer.files[0]) onFile(e.dataTransfer.files[0]);
+      }}
+    >
+      <input ref={input} type="file" hidden onChange={(e) => onFile(e.target.files[0] || null)} />
+      {file ? (
+        <>
+          <strong className="dz-name" title={file.name}>{file.name}</strong>
+          <span className="muted">{(file.size / 1024).toFixed(0)} KB · click to change</span>
+        </>
+      ) : (
+        <>
+          <strong>Drop a driver, package or archive</strong>
+          <span className="muted">or click to browse (.sys, .zip, .cab, .msi, .exe…)</span>
+        </>
+      )}
+    </div>
+  );
+}
 
 function ScanForm({ onStarted, ghidraAvailable }) {
   const [tab, setTab] = useState("upload");
@@ -36,7 +87,6 @@ function ScanForm({ onStarted, ghidraAvailable }) {
       onStarted(job_id);
       setPath("");
       setFile(null);
-      e.target.reset();
     } catch (err) {
       setError(err.message);
     } finally {
@@ -58,10 +108,7 @@ function ScanForm({ onStarted, ghidraAvailable }) {
       </div>
 
       {tab === "upload" ? (
-        <label className="field">
-          <span>Driver, package or archive</span>
-          <input type="file" onChange={(e) => setFile(e.target.files[0] || null)} />
-        </label>
+        <DropZone file={file} onFile={setFile} />
       ) : (
         <label className="field">
           <span>File or folder on the server</span>
@@ -93,6 +140,26 @@ function ScanForm({ onStarted, ghidraAvailable }) {
   );
 }
 
+// One-line result for the scan list: the most important verdict count first.
+function Outcome({ outcome }) {
+  if (!outcome) return null;
+  const v = outcome.verdicts || {};
+  const n = outcome.drivers;
+  if (!n) return <span className="muted">no drivers found</span>;
+  const parts = [];
+  if (v.vulnerable) parts.push(<span key="v" className="chip verdict-vulnerable">{v.vulnerable} vulnerable</span>);
+  if (v.inconclusive) parts.push(<span key="i" className="chip verdict-inconclusive">{v.inconclusive} inconclusive</span>);
+  if (!v.vulnerable && !v.inconclusive && v.not_vulnerable) {
+    parts.push(<span key="n" className="chip verdict-not_vulnerable">all clear</span>);
+  }
+  return (
+    <>
+      {parts}
+      <span>{n} driver{n === 1 ? "" : "s"}</span>
+    </>
+  );
+}
+
 function JobList({ jobs, selected, onSelect }) {
   if (!jobs.length) return <p className="empty">No scans yet.</p>;
   return (
@@ -102,8 +169,10 @@ function JobList({ jobs, selected, onSelect }) {
           <button className={j.id === selected ? "job on" : "job"} onClick={() => onSelect(j.id)}>
             <span className="job-name" title={j.input_path}>{j.input_name}</span>
             <span className="job-meta">
-              <Badge kind={j.status}>{j.status}</Badge>
-              <span>{j.mode}</span>
+              {j.status === "completed" ? <Outcome outcome={j.outcome} /> : <Badge kind={j.status}>{j.status}</Badge>}
+            </span>
+            <span className="job-meta">
+              <span className={`mode mode-${j.mode}`}>{j.mode}</span>
               <span>{fmtTime(j.created)}</span>
             </span>
           </button>
@@ -160,21 +229,36 @@ function Summary({ report }) {
   );
 }
 
+function sortDrivers(drivers) {
+  return [...drivers].sort((x, y) => {
+    const rx = VERDICT_RANK[x.verdict?.verdict] ?? 3;
+    const ry = VERDICT_RANK[y.verdict?.verdict] ?? 3;
+    if (rx !== ry) return rx - ry;
+    return (y.assessment?.risk_score ?? -1) - (x.assessment?.risk_score ?? -1);
+  });
+}
+
+const STATIC_RISK_HELP =
+  "Capability score from imports, strings and code paths. The verdict is the final call: " +
+  "a high score with an 'Inconclusive' verdict means dangerous capabilities exist but the " +
+  "evidence does not show them exposed without protection.";
+
 function DriverTable({ drivers, selected, onSelect }) {
   if (!drivers.length) return <p className="empty">No kernel drivers were found in this input.</p>;
   return (
-    <table className="drivers">
-      <thead>
-        <tr>
-          <th>Driver</th>
-          <th>Verdict</th>
-          <th>Risk</th>
-          <th className="num">Score</th>
-          <th className="num">Findings</th>
-        </tr>
-      </thead>
-      <tbody>
-        {drivers.map((d) => {
+    <div className="table-wrap">
+      <table className="drivers">
+        <thead>
+          <tr>
+            <th>Driver</th>
+            <th>Verdict</th>
+            <th title={STATIC_RISK_HELP}>Static risk <span className="help" aria-hidden="true">?</span></th>
+            <th className="num">Score</th>
+            <th className="num">Findings</th>
+          </tr>
+        </thead>
+        <tbody>
+        {sortDrivers(drivers).map((d) => {
           const a = d.assessment || {};
           const v = d.verdict || {};
           return (
@@ -195,18 +279,57 @@ function DriverTable({ drivers, selected, onSelect }) {
             </tr>
           );
         })}
-      </tbody>
-    </table>
+        </tbody>
+      </table>
+      <p className="table-note">
+        Sorted by verdict, then static score. <strong>Static risk</strong> rates capabilities; the{" "}
+        <strong>verdict</strong> is the final call and also weighs whether those capabilities are
+        reachable without protection.
+      </p>
+    </div>
   );
 }
 
 /* ---- drawer ------------------------------------------------------- */
+
+// Cited items first, then code-path evidence, then the rest; long lists are
+// collapsed so the drawer stays readable.
+const KIND_ORDER = { ghidra: 0, yara: 1, import: 2, string: 3 };
+
+function EvidenceList({ evidence, cited }) {
+  const [all, setAll] = useState(false);
+  const ordered = [...evidence].sort((x, y) =>
+    (cited.has(y.id) - cited.has(x.id)) || ((KIND_ORDER[x.kind] ?? 9) - (KIND_ORDER[y.kind] ?? 9)));
+  const shown = all ? ordered : ordered.slice(0, EVIDENCE_PREVIEW);
+  return (
+    <>
+      <ul className="evidence">
+        {shown.map((e) => (
+          <li key={e.id} className={cited.has(e.id) ? "cited" : ""}>
+            <code>{e.id}</code>
+            <span className="ev-kind">{e.kind}</span>
+            {cited.has(e.id) && <span className="ev-cited">cited</span>}
+            <span>{e.detail}</span>
+            {e.location && <span className="muted"> @ {e.location}</span>}
+          </li>
+        ))}
+      </ul>
+      {ordered.length > EVIDENCE_PREVIEW && (
+        <button className="link more" onClick={() => setAll(!all)}>
+          {all ? "Show fewer" : `Show all ${ordered.length} evidence items`}
+        </button>
+      )}
+    </>
+  );
+}
 
 function Drawer({ driver, onClose }) {
   if (!driver) return null;
   const a = driver.assessment || {};
   const v = driver.verdict || {};
   const cited = new Set(v.cited_evidence_ids || []);
+  // The LLM's per-finding notes, shown inside the matching finding.
+  const notes = Object.fromEntries((v.per_finding || []).map((p) => [p.category, p.assessment]));
   return (
     <aside className="drawer" aria-label="Driver details">
       <header className="drawer-head">
@@ -256,17 +379,9 @@ function Drawer({ driver, onClose }) {
                 <Badge kind={f.severity}>{f.score}</Badge>
               </span>
             </summary>
+            {notes[f.category] && <p className="llm-note">{notes[f.category]}</p>}
             <p className="muted">{f.rationale}</p>
-            <ul className="evidence">
-              {f.evidence.map((e) => (
-                <li key={e.id} className={cited.has(e.id) ? "cited" : ""}>
-                  <code>{e.id}</code>
-                  <span className="ev-kind">{e.kind}</span>
-                  <span>{e.detail}</span>
-                  {e.location && <span className="muted"> @ {e.location}</span>}
-                </li>
-              ))}
-            </ul>
+            <EvidenceList evidence={f.evidence} cited={cited} />
           </details>
         ))}
       </section>
@@ -305,6 +420,28 @@ export default function App() {
     refreshJobs();
   }, [refreshJobs]);
 
+  // The URL hash is the source of truth for what is selected.
+  useEffect(() => {
+    const sync = () => {
+      const h = readHash();
+      setJobId(h.job);
+      setDriverId(h.driver);
+    };
+    sync();
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
+  const selectJob = (id) => writeHash(id, null);
+  const selectDriver = (id) => writeHash(jobId, id);
+
+  // Keep the scan list live while anything is queued or running.
+  const busy = jobs.some((j) => j.status === "running" || j.status === "queued");
+  useEffect(() => {
+    if (!busy) return undefined;
+    const t = setInterval(refreshJobs, 3000);
+    return () => clearInterval(t);
+  }, [busy, refreshJobs]);
+
   // Poll the selected job until it finishes, then load its report.
   useEffect(() => {
     if (!jobId) return undefined;
@@ -312,7 +449,7 @@ export default function App() {
     lastEvent.current = 0;
     setEvents([]);
     setReport(null);
-    setDriverId(null);
+    setJob(null);
 
     async function tick() {
       try {
@@ -355,11 +492,11 @@ export default function App() {
           </div>
         </div>
         <h2 className="section-title">New scan</h2>
-        <ScanForm ghidraAvailable={config?.ghidra_available} onStarted={(id) => { setJobId(id); refreshJobs(); }} />
+        <ScanForm ghidraAvailable={config?.ghidra_available} onStarted={(id) => { selectJob(id); refreshJobs(); }} />
         <h2 className="section-title">
           Scans <button className="link" onClick={refreshJobs}>refresh</button>
         </h2>
-        <JobList jobs={jobs} selected={jobId} onSelect={setJobId} />
+        <JobList jobs={jobs} selected={jobId} onSelect={selectJob} />
         {config && (
           <footer className="env">
             <span>Ghidra: {config.ghidra_available ? "available" : "not found"}</span>
@@ -399,14 +536,14 @@ export default function App() {
             {report && (
               <>
                 <Summary report={report} />
-                <DriverTable drivers={drivers} selected={driverId} onSelect={setDriverId} />
+                <DriverTable drivers={drivers} selected={driverId} onSelect={selectDriver} />
               </>
             )}
           </>
         )}
       </main>
 
-      <Drawer driver={selectedDriver} onClose={() => setDriverId(null)} />
+      <Drawer driver={selectedDriver} onClose={() => selectDriver(null)} />
     </div>
   );
 }

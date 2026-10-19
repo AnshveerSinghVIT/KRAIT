@@ -206,3 +206,36 @@ table.drivers { width: 100%; border-collapse: collapse; background: var(--panel)
   .stat { padding: 10px 12px; }
   table.drivers { display: block; overflow-x: auto; }
 }
+
+/* ---- drop zone ---- */
+.dropzone {
+  border: 1.5px dashed var(--border); border-radius: var(--radius); background: var(--panel);
+  padding: 16px 12px; display: flex; flex-direction: column; gap: 4px; align-items: center;
+  text-align: center; cursor: pointer; font-size: 12px; transition: border-color 0.15s, background 0.15s;
+}
+.dropzone strong { font-size: 13px; }
+.dropzone:hover, .dropzone:focus-visible { border-color: var(--accent); outline: none; }
+.dropzone.over { border-color: var(--accent); background: var(--accent-soft); }
+.dropzone.has-file { border-style: solid; border-color: var(--accent); }
+.dz-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- scan list ---- */
+.job .chip { font-size: 11px; padding: 1px 7px; }
+.mode { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; padding: 1px 6px; border-radius: 4px; background: var(--info-soft); }
+.mode-deep { background: var(--accent-soft); color: var(--accent); }
+
+/* ---- driver table ---- */
+.table-wrap { min-width: 0; }
+.help {
+  display: inline-grid; place-items: center; width: 14px; height: 14px; border-radius: 50%;
+  border: 1px solid var(--muted); font-size: 9px; cursor: help; margin-left: 2px;
+}
+.table-note { font-size: 12px; color: var(--muted); margin: 8px 2px 0; line-height: 1.5; }
+
+/* ---- drawer ---- */
+.llm-note {
+  font-size: 12px; margin: 8px 0 0; padding: 6px 8px; border-left: 3px solid var(--accent);
+  background: var(--accent-soft); border-radius: 0 4px 4px 0;
+}
+.ev-cited { font-size: 10px; font-weight: 600; color: var(--accent); text-transform: uppercase; letter-spacing: 0.05em; }
+button.link.more { margin-top: 6px; padding: 0; font-size: 12px; }

@@ -55,6 +55,10 @@ def test_scan_path_completes_and_reports(client, tmp_path):
     md = client.get(f"/api/jobs/{job_id}/report.md")
     assert md.status_code == 200 and md.text.startswith("# Driver Guardian scan report")
 
+    listed = next(j for j in client.get("/api/jobs").json() if j["id"] == job_id)
+    assert listed["outcome"]["drivers"] == 1
+    assert sum(listed["outcome"]["verdicts"].values()) == 1
+
     events = client.get(f"/api/jobs/{job_id}/events").json()
     assert events["events"] and events["last_id"] >= events["events"][-1]["id"] - 1
 

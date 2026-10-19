@@ -115,6 +115,25 @@ def _candidate_record(artifact: dict, analysis: dict, origins: list[list[dict]])
     }
 
 
+def job_outcome(store: Store, job: dict) -> dict:
+    """Small per-job summary for list views: driver count and verdict counts.
+
+    Reads the analysis cache under the key the scan recorded, so it is cheap
+    (one indexed lookup per unique driver) and never re-runs analysis.
+    """
+    cache_key = ((job.get("stats") or {}).get("analysis") or {}).get("cache_key")
+    drivers = [a for a in store.artifacts_for_job(job["id"])
+               if a.get("relevance") in ("driver", "efi_driver") and a.get("sha256")
+               and not a.get("duplicate_of")]
+    verdicts: Counter = Counter()
+    if cache_key:
+        for a in drivers:
+            row = store.get_analysis(a["sha256"], "static", cache_key)
+            verdict = ((row or {}).get("result") or {}).get("verdict") or {}
+            verdicts[verdict.get("verdict", "not_analyzed")] += 1
+    return {"drivers": len(drivers), "verdicts": dict(verdicts)}
+
+
 def build_report(store: Store, job_id: str) -> dict:
     """Build a complete report for ``job_id`` from persisted manifest data.
 
