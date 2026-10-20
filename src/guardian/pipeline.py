@@ -147,7 +147,15 @@ def run_scan(input_path: str | Path, mode: str = "fast", store: Optional[Store] 
                    if a["relevance"] in ANALYZE_RELEVANCE and a["sha256"]
                    and not a["duplicate_of"]]
         hits = errors = 0
+        total = len(targets)
         for n, art in enumerate(targets, 1):
+            # Structured progress on the job row (what the UI polls) plus a
+            # readable line in the event log. Deep analysis takes ~30 s per
+            # driver, so per-target progress is what keeps a long scan legible.
+            store.update_job(jid, stats={"discovery": stats.as_dict(), "progress": {
+                "done": n - 1, "total": total, "current": art["name"],
+                "relevance": art["relevance"], "deep": deep}})
+            say(f"analyzing {art['name']} ({n}/{total})")
             try:
                 _, hit = _analyze_one(store, art, key, scanner, cfg, deep, provider)
                 hits += hit
@@ -156,8 +164,6 @@ def run_scan(input_path: str | Path, mode: str = "fast", store: Optional[Store] 
                 errors += 1
                 store.update_artifact(art["id"], status="analysis_failed", error=str(e)[:2000])
                 store.event(jid, "static", f"{art['name']}: analysis failed: {e}", "error")
-            if n % 50 == 0:
-                say(f"analyzed {n}/{len(targets)}")
         analysis = {"analyzed": len(targets), "cache_hits": hits, "errors": errors,
                     "cache_key": key, "deep": deep}
         say(f"analyzed {len(targets)} unique binaries ({hits} from cache, {errors} errors)")

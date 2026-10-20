@@ -29,6 +29,7 @@ FRONTEND_DIST = Path(__file__).resolve().parents[3] / "frontend" / "dist"
 class ScanRequest(BaseModel):
     path: str = Field(..., description="file or directory path on the server to scan")
     mode: str = Field("fast", pattern="^(fast|deep)$")
+    ai: bool = Field(False, description="request an AI verdict (needs a configured key)")
 
 
 class ScanResponse(BaseModel):
@@ -68,7 +69,10 @@ def create_app(cfg: Optional[Config] = None, *, serve_frontend: bool = True) -> 
 
     @app.get("/api/config")
     def config() -> dict:
-        return cfg.summary()
+        # ai_available: a key exists, so a scan may request an AI verdict even
+        # when the server itself was not started with --llm.
+        return {**cfg.summary(), "ai_available": runner.ai_available,
+                "ai_model": cfg.llm.gemini_model if runner.ai_available else None}
 
     @app.get("/api/dashboard")
     def dashboard(s: Store = Depends(store)) -> dict:
@@ -132,16 +136,17 @@ def create_app(cfg: Optional[Config] = None, *, serve_frontend: bool = True) -> 
         src = Path(req.path)
         if not src.exists():
             raise HTTPException(status_code=400, detail=f"path does not exist: {src}")
-        return ScanResponse(job_id=runner.submit_path(src, mode=req.mode))
+        return ScanResponse(job_id=runner.submit_path(src, mode=req.mode, ai=req.ai))
 
     @app.post("/api/scan/upload", response_model=ScanResponse)
-    async def scan_upload(file: UploadFile, mode: str = "fast") -> ScanResponse:
+    async def scan_upload(file: UploadFile, mode: str = "fast", ai: bool = False) -> ScanResponse:
         if mode not in ("fast", "deep"):
             raise HTTPException(status_code=400, detail="mode must be 'fast' or 'deep'")
         data = await file.read()
         if not data:
             raise HTTPException(status_code=400, detail="uploaded file is empty")
-        return ScanResponse(job_id=runner.submit_upload(file.filename or "upload.bin", data, mode))
+        return ScanResponse(job_id=runner.submit_upload(file.filename or "upload.bin", data,
+                                                        mode, ai=ai))
 
     @app.get("/api/jobs/{job_id}")
     def job(job_id: str, s: Store = Depends(store)) -> dict:
