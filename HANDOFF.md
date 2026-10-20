@@ -4,7 +4,7 @@ This document is for whoever picks up KRAIT next. It covers what works,
 how it was verified, how far the results can be trusted, and what is left to
 do, in priority order. Read [README.md](README.md) first for setup.
 
-Last updated: 2026-10-19.
+Last updated: 2026-10-20.
 
 ---
 
@@ -17,13 +17,18 @@ All planned components are built and working end to end:
 | Recursive discovery and extraction | done | unit tests; zip of drivers unpacked in UI test |
 | Static capability engine | done | unit tests; 470 System32 drivers scanned |
 | YARA layer (accepted / candidates) | done | unit tests; AsIO3 rule matches 1 of 470 drivers |
-| Ghidra deep stage | done | real Ghidra 12.1.4 runs on 30 drivers |
-| Deterministic verdict | done | unit tests + benchmark |
-| LLM verdict (Gemini / Ollama) | done (Gemini live-tested; Ollama not) | live Gemini calls on 30 drivers |
-| FastAPI backend + React UI | done | API tests; 15 automated browser checks in headless Edge |
-| Benchmark harness | done | unit tests + two full corpus runs |
+| Ghidra deep stage | done | real Ghidra 12.1.4 runs on 100 drivers (Windows and macOS) |
+| Deterministic verdict | done | unit tests + held-out benchmark (§3.1) |
+| LLM verdict (Gemini / Ollama) | done (Gemini measured; Ollama not) | 67 live Gemini verdicts in the held-out benchmark (§3.1); retry/backoff unit-tested |
+| FastAPI backend + React UI | done | API tests; headless-Chromium render checks of every view, both themes, phone width |
+| Benchmark harness | done | unit tests + four full corpus runs |
+| Labelled corpus builder | done | `benchmarks/fetch_corpus.py`; 70 drivers, every download hash-verified |
 
 Test suite: **167 tests pass** (`python -m pytest -q`).
+
+Platform note: everything except the Windows-only paths in the docs runs on
+macOS/arm64 as well (Python 3.14, JDK 21, Ghidra 12.1.4). The scanner only
+reads PE files, so the host OS does not matter.
 
 ---
 
@@ -56,6 +61,13 @@ not `vulnerable` (fdc is a Microsoft inbox driver).
 
 ### 2.3 Accuracy benchmark (the credibility test)
 
+0. Build the corpus (reproducible; see README for what it pulls and from where):
+   ```powershell
+   python benchmarks/fetch_corpus.py --positives 30 --negatives 40
+   ```
+   This writes `benchmarks/corpus/` and `benchmarks/labels.local.csv` (both
+   gitignored) plus a `provenance.json` recording every sample's source URL,
+   family and publisher. To use your own samples instead:
 1. Put samples in `benchmarks/corpus/` (gitignored; never commit drivers).
 2. Create `benchmarks/labels.local.csv` (gitignored), one row per driver:
    ```
@@ -94,47 +106,115 @@ Run `guardian serve` and open http://127.0.0.1:8077.
 5. Press the browser Back button. The panel should close.
 6. Narrow the window to phone width. Nothing should scroll sideways, and the
    panel should overlay the page.
+7. Open the **Metrics** tab. Tile numbers must match the driver table: drivers
+   analysed = row count, and the verdict legend counts = the chips in the
+   table. "Show data tables" prints the same numbers as text.
+8. Switch to the **Accuracy** view. It lists the runs in `work/benchmarks/`;
+   the three counting modes change the scores and the confusion matrix
+   together. With no runs on disk it shows the commands to produce one.
+9. Toggle the theme (next to the title). Both themes must be readable, and the
+   choice survives a reload.
+10. With "reduce motion" enabled in the OS, the views must still render
+    complete — no animation is load-bearing.
 
 ---
 
 ## 3. Results so far, and how much to trust them
 
-### 3.1 Numbers
+### 3.1 Numbers — held-out corpus (2026-10-20)
 
-Corpus: 30 drivers from one Windows 11 machine. **1 positive** (`AsIO3.sys`,
-ASUS hardware-access driver v1.02.30, SHA-256 `a2a59a86…f9f9`, a family listed
-on LOLDrivers) and **29 negatives** (Microsoft-signed inbox drivers, 20 of them
-deliberately chosen because they create a device *and* import dangerous APIs).
+**This is the headline result.** 70 drivers, none of which were used to tune
+anything: 30 known-vulnerable samples from LOLDrivers spanning 11 capability
+families, and 40 Microsoft inbox drivers pulled from Microsoft's symbol
+server. Rebuild it with `python benchmarks/fetch_corpus.py` (same `--seed`,
+same corpus).
 
-| Run | Precision | Recall | Accuracy | Inconclusive |
-| --- | ---: | ---: | ---: | ---: |
-| Deep, deterministic verdict (strict) | 1.00 | 1.00 | 1.00 | 25 of 30 |
-| Deep, + Gemini verdict (strict) | 1.00 | 1.00 | 1.00 | 22 of 30 |
+Deep scan (Ghidra) both times; the only difference is who makes the final call.
 
-`AsIO3.sys` was the only `vulnerable` verdict, with physical-memory mapping,
-PCI-config access and a process-notify callback reachable from its dispatch
-handlers with no access check found. The LLM cleared 3 more benign drivers
-(bfs, KslD, fastfat) to `not_vulnerable`. 16 of the 30 LLM calls hit Gemini's
-free-tier quota (HTTP 429) and fell back to the deterministic verdict, as
-designed.
+| Counting mode | Verdict | Precision | Recall | F1 | Accuracy |
+| --- | --- | ---: | ---: | ---: | ---: |
+| strict | deterministic | **0.875** | 0.233 | 0.368 | 0.657 |
+| strict | + Gemini LLM | 0.750 | **0.600** | **0.667** | **0.743** |
+| lenient | deterministic | 0.444 | 0.933 | 0.602 | 0.471 |
+| lenient | + Gemini LLM | 0.519 | 0.900 | 0.659 | 0.600 |
+| decided only | deterministic | 0.875 | 0.778 | 0.824 | 0.800 |
+| decided only | + Gemini LLM | 0.750 | 0.667 | 0.706 | 0.690 |
 
-### 3.2 Why these numbers are NOT yet strong evidence
+| | deterministic | + Gemini LLM |
+| --- | ---: | ---: |
+| TP / FP / TN / FN (strict) | 7 / 1 / 39 / 23 | 18 / 6 / 34 / 12 |
+| Abstention | 55 of 70 (79%) | **28 of 70 (40%)** |
+| Verdicts actually made by the LLM | — | 67 of 70 (3 fell back) |
 
-Treat the numbers above as a **smoke test**, not a validated accuracy figure:
+**The LLM layer is doing real work, and it is a trade, not a free win.** It
+roughly triples strict recall (7 → 18 true positives) and halves abstention,
+at the cost of precision (1 → 6 false positives). Which one you want depends
+on the deployment: a blocking gate wants the deterministic verdict, a review
+queue wants the LLM. Model: `gemini-3.1-flash-lite` at temperature 0.
 
-1. **One positive.** Recall of 1.00 means 1 of 1. Nothing is known yet about
-   recall across different vulnerable-driver families.
-2. **Tuned on the test set.** After the first run produced 3 false positives
-   (ksecdd, rdbss, dam), the capability catalog and the deterministic verdict
-   rule were recalibrated and the *same* 30 drivers were re-run. The final
-   precision is therefore optimistic. It must be re-measured on drivers that
-   were not used for tuning.
-3. **Labels are assumptions.** "Microsoft-signed inbox driver ⇒ benign" is
-   reasonable but unproven for every driver.
-4. **High abstention.** 22–25 of 30 were `inconclusive`. Precision is perfect
-   partly because the tool commits rarely. The **lenient** row in the benchmark
-   output shows the cost of that caution.
-5. **One machine, one Windows build, x64 only.**
+Fast scan (static + YARA only) on the same corpus, for comparison: *zero*
+`vulnerable` verdicts, 63 of 70 inconclusive, strict recall 0.00. Static
+evidence alone cannot commit, which is the design working as intended — but it
+means fast mode is an inventory tool, not a detector.
+
+Fast scan (static + YARA only) on the same corpus, for comparison: *zero*
+`vulnerable` verdicts, 63 of 70 inconclusive, strict recall 0.00. Static
+evidence alone cannot commit, which is the design working as intended — but it
+means fast mode is an inventory tool, not a detector.
+
+#### Per-family recall (deep, strict)
+
+| Family | deterministic | + LLM | | Family | deterministic | + LLM |
+| --- | ---: | ---: | --- | --- | ---: | ---: |
+| io_port_access | 2/2 | 2/2 | | arbitrary_memory_rw | 0/3 | **3/3** |
+| physical_memory | 2/3 | **3/3** | | process_control | 0/3 | **2/3** |
+| hardware_vendor_io | 2/3 | 2/3 | | module_loading | 0/3 | **2/3** |
+| msr_port_io | 1/2 | 1/2 | | unclassified | 0/3 | **2/3** |
+| edr_killer | 0/1 | **1/1** | | callback_tampering | 0/3 | 0/3 |
+| | | | | malicious_other | 0/4 | 0/4 |
+
+The deterministic split is not random: it is exactly the rule in
+`deterministic_verdict`. Only the hardware/memory primitives in
+`HARDWARE_PRIMITIVES` escalate an unprotected path to `vulnerable`; every other
+category deliberately stops at `inconclusive, review`. Those zero rows were the
+engine declining to decide, not failing to detect — and the LLM column is the
+evidence for that reading: it converts five of those families into real
+detections without the engine changing at all.
+
+Two families resist both: `callback_tampering` (0/3) and `malicious_other`
+(0/4). Worth a look — the `malicious_other` samples are mostly loaders whose
+danger is not a catalogued kernel capability at all.
+
+**False positives.** Deterministic: one, `storport.sys` (dispatch-reachable
+physical-memory path, no recognised check). With the LLM: six, all Microsoft
+inbox drivers — `afd`, `volsnap`, `mountmgr`, `classpnp`, `mup`, `partmgr`.
+That is the precision cost in concrete form, and the obvious next tuning
+target: these are exactly the drivers that legitimately reach dangerous
+capabilities behind checks the analysis cannot name.
+
+#### Two decided false negatives, and what they show
+
+| Driver | Why |
+| --- | --- |
+| `WinRing0x64.sys` | **Structural gap**: MSR and port access compile to `rdmsr`/`wrmsr`/`in`/`out` *instructions*, never imports. `WinRing0x64.sys` has a `rdmsr` at `0x1400014fa` and zero MSR-related imports, so the `model_specific_registers` and most of `io_port_access` catalog entries (`__readmsr`, `READ_PORT_UCHAR`, `__inbyte`, …) can never match from an import table. The driver scored 0 and was confidently called `not_vulnerable`. |
+| `XiaoH.sys` | Scored 0 — no catalogued capability in its imports at all. |
+
+The `WinRing0` case is worth fixing before any other accuracy work: see §4 P1-0.
+
+### 3.2 How far these numbers go
+
+1. **Held out, but one corpus.** Nothing here was used for tuning, which the
+   previous round's numbers could not claim. It is still 70 drivers.
+2. **Labels are assumptions.** "LOLDrivers entry ⇒ vulnerable" and "Microsoft
+   inbox driver ⇒ benign" are both reasonable and both unverified per driver.
+   `storport.sys` being the lone false positive is a label worth re-checking.
+3. **Abstention dominates.** 79% inconclusive. Precision of 0.875 describes 8
+   committed calls. Read every score next to the abstention rate.
+4. **x64 only, one Ghidra version, one run.** Verdict stability across repeat
+   runs has not been measured.
+5. **Superseded numbers.** An earlier 30-driver run reported precision 1.00 /
+   recall 1.00, but the catalog and verdict rule had been recalibrated against
+   that same set, and it contained one positive. The table above replaces it.
 
 ### 3.3 What makes the results checkable
 
@@ -155,22 +235,63 @@ Treat the numbers above as a **smoke test**, not a validated accuracy figure:
 
 ---
 
+### 3.4 Reproducing the LLM run
+
+```powershell
+guardian --llm gemini benchmark benchmarks/corpus --labels benchmarks/labels.local.csv ^
+  --mode deep --output work/benchmarks/deep-llm
+```
+
+Ghidra evidence is cached per driver, so this takes minutes rather than the
+hour the first deep run costs. It needs a working key on a free-tier account
+and `GUARDIAN_GEMINI_MODEL=gemini-3.1-flash-lite` — see §5 for why the model
+choice matters and how to tell a dead key from a dead billing account.
+
+Not yet measured: **verdict stability**. The LLM runs at temperature 0 but is
+not guaranteed deterministic, and every number in §3.1 comes from a single
+pass. Run the same corpus twice and report the agreement rate before quoting
+the LLM figures as settled.
+
+---
+
 ## 4. Remaining work (priority order)
 
 ### P1: needed for credible results
 
-1. **More positives.** Collect 20 or more known-vulnerable drivers across
-   families (physical memory, MSR, port I/O, process termination) from
-   [LOLDrivers](https://www.loldrivers.io/), with SHA-256 labels. Handle samples
-   inside a VM. Windows Defender will quarantine many of them; the tool never
-   loads them, but you should still not install them.
-2. **Held-out evaluation.** Build a second benign set (for example 40 other
-   System32 drivers, plus third-party drivers from a clean machine) that was
-   **not** used for any tuning, and report results on it separately from the
-   30-driver tuning set.
-3. **Report it properly.** Per-family recall, false-positive rate on the
-   held-out set, abstention rate, and the confusion matrix for each of strict,
-   lenient and decided-only.
+0. **Detect MSR and port I/O at the instruction level.** This is now the
+   biggest single accuracy gap. `model_specific_registers` and most of
+   `io_port_access` are catalogued as *imports* (`__readmsr`, `__writemsr`,
+   `READ_PORT_UCHAR`, `__inbyte`, …), but those are compiler intrinsics that
+   compile to `rdmsr` / `wrmsr` / `in` / `out` instructions and never appear in
+   an import table. **Both categories are therefore effectively dead under
+   import-only analysis**, which is how `WinRing0x64.sys` — the canonical
+   MSR-access vulnerable driver — scored 0 and was called `not_vulnerable`
+   (§3.1). `capstone` is already a declared dependency and currently unused.
+   Two steps:
+   - Static: disassemble executable sections in `pe_inspect.py`, record
+     `rdmsr`/`wrmsr`/`in`/`out` sites as evidence with their VA (a new `asm-`
+     evidence kind), and bump `INSPECT_VERSION`. This lifts the affected
+     drivers to `observed`/`exposed`.
+   - Deep: teach `DriverPathEvidence.java` to treat those instructions as
+     capability sinks inside dispatch-reachable functions, so they can reach
+     `unprotected` like an API call does. Bump `GHIDRA_STAGE_VERSION`.
+
+   Measure on the existing corpus afterwards; the msr_port_io and
+   io_port_access families are the ones that should move.
+
+1. ~~**More positives.**~~ Done. 30 LOLDrivers samples across 11 families, built
+   reproducibly by `benchmarks/fetch_corpus.py`.
+2. ~~**Held-out evaluation.**~~ Done. The 70-driver corpus in §3.1 was not used
+   for any tuning. The old 30-driver numbers are superseded.
+3. ~~**Report it properly.**~~ Done: per-family recall, confusion matrix and
+   abstention rate are in §3.1, and the **Accuracy** view in the web UI renders
+   any benchmark run from `work/benchmarks/`.
+4. ~~**Measure the LLM layer**~~ Done (§3.1): it triples strict recall and
+   halves abstention, at a precision cost of five extra false positives, all
+   Microsoft inbox drivers. **Now the priority is that precision cost** — work
+   out what `afd`, `volsnap`, `mountmgr`, `classpnp`, `mup` and `partmgr` have
+   in common that the prompt or the evidence bundle is not conveying, and
+   re-measure. Also run the corpus twice to report verdict stability.
 
 ### P2: accuracy improvements
 
@@ -205,7 +326,8 @@ Treat the numbers above as a **smoke test**, not a validated accuracy figure:
     tests skip automatically when it is absent).
 11. **UI.** No per-scan LLM toggle (the server's `--llm` setting applies), no
     job deletion, and **no authentication**. Keep `guardian serve` bound to
-    127.0.0.1 and do not expose it on a network.
+    127.0.0.1 and do not expose it on a network. The Accuracy view only reads
+    benchmark results; it cannot start a benchmark run.
 12. **Coverage.** 32-bit and ARM64 drivers are untested. Parallel Ghidra
     workers (`ghidra.workers` > 1) are untested.
 
@@ -226,6 +348,27 @@ Treat the numbers above as a **smoke test**, not a validated accuracy figure:
   first (as the test does) to see the real error.
 - **Retired Gemini model.** `gemini-2.5-flash` returns HTTP 404 for new keys.
   The default is now `gemini-3.8-flash` (override with `GUARDIAN_GEMINI_MODEL`).
+- **Gemini billing, not quota.** An out-of-credit AI Studio project returns
+  HTTP **402** on every model, including ones the `models` listing shows as
+  available. The listing endpoint still answers 200, so "the key works" is not
+  evidence the verdict path works — scan one driver with `--llm gemini` and
+  check `fallback_reason` in the report. `:countTokens` is free and also
+  answers 200 on a dead project, so it tells key validity apart from billing
+  state: key bad ⇒ countTokens fails; billing dead ⇒ countTokens passes and
+  `:generateContent` 402s.
+- **A 402 kills every key on the billing account**, not just one project, so
+  minting a fresh key under the same account does not help. A key from an
+  unrelated account does.
+- **Pick the model for the free tier.** Gemini 3.x *Flash* free allowance is
+  small (reported ~20 requests/day); *Flash-Lite* is far larger (~500/day). A
+  70-driver benchmark needs the latter, so `.env` sets
+  `GUARDIAN_GEMINI_MODEL=gemini-3.1-flash-lite`. On 3.x Flash the run would
+  silently become mostly deterministic fallback — which is what happened to the
+  earlier 30-driver run (16 of 30 hit HTTP 429).
+- **A non-Windows Python may not trust the system CA store.** Homebrew/pyenv
+  builds fail `fetch_corpus.py` downloads with `CERTIFICATE_VERIFY_FAILED`;
+  the script uses certifi's bundle when it is installed. Verification is never
+  disabled.
 - **Never commit samples.** `.gitignore` blocks `*.sys`, `*.bin` and `*.cat`,
   and the `samples/`, `benchmarks/corpus/` and `work/` directories. Do not
   override it with `git add -f`.
@@ -242,7 +385,12 @@ Treat the numbers above as a **smoke test**, not a validated accuracy figure:
 | Improve dispatch / path recovery | `ghidra_scripts/DriverPathEvidence.java` (bump `GHIDRA_STAGE_VERSION` in `src/guardian/ghidra/runner.py`) |
 | Add a YARA rule | `rules/candidates/` first; see `rules/README.md` |
 | Change scoring tiers | `src/guardian/capabilities/engine.py` (bump `ENGINE_VERSION`) |
-| UI | `frontend/src/App.jsx`, `styles.css`; `npm run build` |
+| UI shell, routing, scan flow | `frontend/src/App.jsx`; `npm run build` |
+| Metrics tab | `frontend/src/Metrics.jsx` (composition), `charts.jsx` (bars, tiles, tooltips) |
+| Accuracy view | `frontend/src/Accuracy.jsx`; data from `GET /api/benchmarks` |
+| Theme tokens, chart colours, animation | `frontend/src/styles.css` (tokens at the top; motion at the bottom) |
+| Scan-level metric numbers | `_metrics()` in `src/guardian/reporting/report.py` |
+| Corpus building | `benchmarks/fetch_corpus.py` |
 
 Bumping the version constants is what invalidates cached results. Skipping it
 means old results are silently reused.

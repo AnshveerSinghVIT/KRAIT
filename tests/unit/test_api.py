@@ -84,3 +84,43 @@ def test_bad_mode_rejected(client, tmp_path):
     driver = tmp_path / "d.sys"
     driver.write_bytes(make_pe(subsystem=1))
     assert client.post("/api/scan", json={"path": str(driver), "mode": "nope"}).status_code == 422
+
+
+def test_benchmarks_index_and_fetch(client, tmp_path):
+    """The benchmark endpoints read result files the CLI wrote, nothing more."""
+    import json
+
+    run_dir = tmp_path / "work" / "benchmarks" / "run1"
+    run_dir.mkdir(parents=True)
+    payload = {
+        "job_id": "abc123", "labelled": 2, "inconclusive": 1, "abstention_rate": 0.5,
+        "strict": {"tp": 1, "fp": 0, "tn": 1, "fn": 0, "precision": 1.0},
+        "decided": {"tp": 1, "fp": 0, "tn": 0, "fn": 0},
+        "items": [{"name": "a.sys", "label": "vulnerable", "verdict": "vulnerable"}],
+    }
+    (run_dir / "benchmark-abc123.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    rows = client.get("/api/benchmarks").json()
+    assert [r["id"] for r in rows] == ["benchmark-abc123"]
+    assert rows[0]["run"] == "run1" and rows[0]["labelled"] == 2
+
+    full = client.get("/api/benchmarks/benchmark-abc123").json()
+    assert full["items"][0]["name"] == "a.sys"
+
+
+def test_benchmark_unknown_id_is_404(client):
+    assert client.get("/api/benchmarks/benchmark-nope").status_code == 404
+
+
+def test_benchmark_id_cannot_escape_the_directory(client, tmp_path):
+    """A traversal-shaped id resolves against the index, so it finds nothing."""
+    secret = tmp_path / "secret.json"
+    secret.write_text('{"a": 1}', encoding="utf-8")
+    assert client.get("/api/benchmarks/..%2F..%2Fsecret").status_code == 404
+
+
+def test_malformed_benchmark_file_is_skipped_not_fatal(client, tmp_path):
+    bench = tmp_path / "work" / "benchmarks"
+    bench.mkdir(parents=True)
+    (bench / "benchmark-broken.json").write_text("{not json", encoding="utf-8")
+    assert client.get("/api/benchmarks").json() == []
