@@ -17,6 +17,8 @@ async function req(path, options) {
 export const api = {
   config: () => req("/api/config"),
   dashboard: () => req("/api/dashboard"),
+  benchmarks: () => req("/api/benchmarks"),
+  benchmark: (id) => req(`/api/benchmarks/${encodeURIComponent(id)}`),
   jobs: (limit = 50) => req(`/api/jobs?limit=${limit}`),
   job: (id) => req(`/api/jobs/${id}`),
   report: (id) => req(`/api/jobs/${id}/report`),

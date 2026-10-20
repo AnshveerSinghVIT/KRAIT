@@ -33,14 +33,41 @@ class GeminiProvider(Provider):
     name = "gemini"
     ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
-    def __init__(self, api_key: str, model: str = "gemini-3.8-flash", timeout_s: int = 120):
+    # A free-tier key has a per-minute request limit, and a benchmark run calls
+    # once per driver back to back. Without a retry the first burst exhausts the
+    # minute, every later driver falls back to the deterministic verdict, and the
+    # run looks like a measurement of the LLM when it is mostly a measurement of
+    # the fallback. These statuses are the transient ones: 429 rate limit, and
+    # 500/503 server-side blips. A 402 (no credit) or 404 (bad model) is
+    # permanent, so it fails immediately rather than sleeping pointlessly.
+    RETRY_STATUSES = frozenset({429, 500, 503})
+    MAX_ATTEMPTS = 4
+    BACKOFF_BASE_S = 2.0
+
+    def __init__(self, api_key: str, model: str = "gemini-3.8-flash", timeout_s: int = 120,
+                 max_attempts: int = MAX_ATTEMPTS):
         if not api_key:
             raise ProviderError("gemini: no API key configured")
         self._api_key = api_key
         self.model = model
         self.timeout_s = timeout_s
+        self.max_attempts = max(1, max_attempts)
+
+    def _retry_delay(self, resp, attempt: int) -> float:
+        """Honour Retry-After when the server sends one, else exponential backoff."""
+        header = resp.headers.get("Retry-After") if resp is not None else None
+        if header:
+            try:
+                # Cap it: a free-tier reset can be advertised as a whole minute,
+                # and a scan should not block on a quota that is already spent.
+                return min(float(header), 60.0)
+            except ValueError:
+                pass
+        return self.BACKOFF_BASE_S * (2 ** attempt)
 
     def complete(self, system: str, user: str) -> str:
+        import time
+
         import httpx
 
         body = {
@@ -49,12 +76,17 @@ class GeminiProvider(Provider):
             "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
         }
         url = self.ENDPOINT.format(model=self.model)
-        try:
-            resp = httpx.post(url, params={"key": self._api_key}, json=body,
-                              timeout=self.timeout_s)
-        except Exception as e:
-            raise ProviderError(f"gemini request failed: {type(e).__name__}") from None
-        if resp.status_code != 200:
+        for attempt in range(self.max_attempts):
+            try:
+                resp = httpx.post(url, params={"key": self._api_key}, json=body,
+                                  timeout=self.timeout_s)
+            except Exception as e:
+                raise ProviderError(f"gemini request failed: {type(e).__name__}") from None
+            if resp.status_code == 200:
+                break
+            if resp.status_code in self.RETRY_STATUSES and attempt < self.max_attempts - 1:
+                time.sleep(self._retry_delay(resp, attempt))
+                continue
             raise ProviderError(f"gemini HTTP {resp.status_code}: {self._error_message(resp)}")
         try:
             parts = resp.json()["candidates"][0]["content"]["parts"]

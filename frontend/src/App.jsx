@@ -1,14 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
+import Accuracy from "./Accuracy.jsx";
+import Metrics from "./Metrics.jsx";
+import { Counter, VERDICT_ICON, VERDICT_LABEL } from "./charts.jsx";
 
-const VERDICT_LABEL = {
-  vulnerable: "Vulnerable",
-  not_vulnerable: "Not vulnerable",
-  inconclusive: "Inconclusive",
-};
 // Table order: verdicts that need attention first.
 const VERDICT_RANK = { vulnerable: 0, inconclusive: 1, not_vulnerable: 2 };
 const EVIDENCE_PREVIEW = 5;
+
+// The pipeline, as the backend reports it (job.stage). Shown as a stepper so a
+// running scan says what it is doing rather than only that it is busy.
+const STAGES = [
+  ["discovery", "Discovery", "unpacking and hashing"],
+  ["analysis", "Analysis", "imports, capabilities, YARA"],
+  ["verdict", "Verdict", "evidence-cited decision"],
+];
+
+function stageIndex(stage) {
+  if (!stage || stage === "queued") return -1;
+  if (stage === "discovery") return 0;
+  if (stage === "static_analysis" || stage === "deep_analysis") return 1;
+  if (stage === "done") return 3;
+  return 2;
+}
 
 function fmtTime(seconds) {
   if (!seconds) return "";
@@ -17,15 +31,50 @@ function fmtTime(seconds) {
   });
 }
 
-// Selection lives in the URL hash (#/job/<id>/driver/<id>) so a reload or the
-// back button keeps your place.
-function readHash() {
-  const m = window.location.hash.match(/^#\/job\/([^/]+)(?:\/driver\/([^/]+))?/);
-  return { job: m ? m[1] : null, driver: m && m[2] ? m[2] : null };
+/* ---- theme -------------------------------------------------------- */
+
+// Light stays the default; the choice is remembered per browser. Stored on the
+// documentElement so the stylesheet's [data-theme] scope wins over OS dark.
+function useTheme() {
+  const [theme, setTheme] = useState(() => {
+    try {
+      return localStorage.getItem("guardian-theme") || "light";
+    } catch {
+      return "light"; // private mode / blocked storage: fall back, never throw
+    }
+  });
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      localStorage.setItem("guardian-theme", theme);
+    } catch {
+      /* not worth surfacing: the theme still applies for this session */
+    }
+  }, [theme]);
+  return [theme, () => setTheme((t) => (t === "dark" ? "light" : "dark"))];
 }
 
-function writeHash(job, driver) {
-  const next = job ? `#/job/${job}${driver ? `/driver/${driver}` : ""}` : "#/";
+/* ---- selection in the URL ----------------------------------------- */
+
+// Selection lives in the URL hash (#/job/<id>/driver/<id>) so a reload or the
+// back button keeps your place. #/accuracy is the one non-scan view.
+function readHash() {
+  if (window.location.hash.startsWith("#/accuracy")) return { view: "accuracy" };
+  // The id classes exclude '?' so the ?tab= suffix cannot be swallowed into
+  // the job id — which silently turned the report request into a job request.
+  const m = window.location.hash.match(/^#\/job\/([^/?]+)(?:\/driver\/([^/?]+))?(?:\?tab=(\w+))?/);
+  return {
+    view: "triage",
+    job: m ? m[1] : null,
+    driver: m && m[2] ? m[2] : null,
+    tab: (m && m[3]) || "drivers",
+  };
+}
+
+function writeHash(job, driver, tab = "drivers") {
+  const next = job
+    ? `#/job/${job}${driver ? `/driver/${driver}` : ""}${tab !== "drivers" ? `?tab=${tab}` : ""}`
+    : "#/";
   if (window.location.hash !== next) window.location.hash = next;
 }
 
@@ -61,6 +110,7 @@ function DropZone({ file, onFile }) {
         </>
       ) : (
         <>
+          <span className="dz-icon" aria-hidden="true">⤓</span>
           <strong>Drop a driver, package or archive</strong>
           <span className="muted">or click to browse (.sys, .zip, .cab, .msi, .exe…)</span>
         </>
@@ -132,7 +182,7 @@ function ScanForm({ onStarted, ghidraAvailable }) {
         <p className="hint warn">Ghidra was not found; deep scans will fall back to static analysis.</p>
       )}
 
-      <button className="primary" disabled={!ready || busy}>
+      <button className={`primary${busy ? " busy" : ""}`} disabled={!ready || busy}>
         {busy ? "Starting…" : "Start scan"}
       </button>
       {error && <p className="hint error">{error}</p>}
@@ -164,8 +214,8 @@ function JobList({ jobs, selected, onSelect }) {
   if (!jobs.length) return <p className="empty">No scans yet.</p>;
   return (
     <ul className="job-list">
-      {jobs.map((j) => (
-        <li key={j.id}>
+      {jobs.map((j, i) => (
+        <li key={j.id} style={{ "--delay": `${Math.min(i, 8) * 35}ms` }}>
           <button className={j.id === selected ? "job on" : "job"} onClick={() => onSelect(j.id)}>
             <span className="job-name" title={j.input_path}>{j.input_name}</span>
             <span className="job-meta">
@@ -184,47 +234,38 @@ function JobList({ jobs, selected, onSelect }) {
 
 /* ---- main pane ---------------------------------------------------- */
 
+/** Live scan progress: which stage, plus the event log the backend emits. */
 function Progress({ job, events }) {
+  const current = stageIndex(job.stage);
+  const failed = job.status === "failed";
   return (
     <div className="progress">
+      <ol className="stepper">
+        {STAGES.map(([key, label, detail], i) => {
+          const state = failed && i === current ? "failed"
+            : i < current ? "done" : i === current ? "active" : "todo";
+          return (
+            <li key={key} className={`step step-${state}`}>
+              <span className="step-dot" aria-hidden="true">
+                {state === "done" ? "✓" : state === "failed" ? "✕" : i + 1}
+              </span>
+              <span className="step-text">
+                <strong>{label}</strong>
+                <span className="muted">{detail}</span>
+              </span>
+            </li>
+          );
+        })}
+      </ol>
       <div className="progress-head">
         <Badge kind={job.status}>{job.status}</Badge>
-        <span>Stage: {job.stage}</span>
+        <span className="muted">{job.stage}</span>
       </div>
       <ol className="event-log">
         {events.slice(-12).map((e) => (
-          <li key={e.id} className={`ev-${e.level}`}>
-            {e.message}
-          </li>
+          <li key={e.id} className={`ev-${e.level}`}>{e.message}</li>
         ))}
       </ol>
-    </div>
-  );
-}
-
-function Summary({ report }) {
-  const s = report.summary;
-  const stats = [
-    ["Artifacts", s.artifacts],
-    ["Unique blobs", s.unique_content],
-    ["Analyzed", s.static_analysis.unique_targets],
-    ["Findings", s.finding_count],
-  ];
-  return (
-    <div className="summary">
-      {stats.map(([label, value]) => (
-        <div key={label} className="stat">
-          <span className="stat-value">{value}</span>
-          <span className="stat-label">{label}</span>
-        </div>
-      ))}
-      <div className="stat verdicts">
-        {Object.entries(s.verdicts || {}).map(([v, n]) => (
-          <span key={v} className={`chip verdict-${v}`}>
-            {VERDICT_LABEL[v] || v}: {n}
-          </span>
-        ))}
-      </div>
     </div>
   );
 }
@@ -243,6 +284,18 @@ const STATIC_RISK_HELP =
   "a high score with an 'Inconclusive' verdict means dangerous capabilities exist but the " +
   "evidence does not show them exposed without protection.";
 
+/** A verdict chip. The icon is not decoration: the amber and red status steps
+ *  sit below 3:1 on a light surface, so the shape carries the state too. */
+function VerdictChip({ verdict }) {
+  if (!verdict) return <span className="chip">—</span>;
+  return (
+    <span className={`chip verdict-${verdict}`}>
+      <span className="chip-icon" aria-hidden="true">{VERDICT_ICON[verdict]}</span>
+      {VERDICT_LABEL[verdict] || verdict}
+    </span>
+  );
+}
+
 function DriverTable({ drivers, selected, onSelect }) {
   if (!drivers.length) return <p className="empty">No kernel drivers were found in this input.</p>;
   return (
@@ -258,19 +311,18 @@ function DriverTable({ drivers, selected, onSelect }) {
           </tr>
         </thead>
         <tbody>
-        {sortDrivers(drivers).map((d) => {
+        {sortDrivers(drivers).map((d, i) => {
           const a = d.assessment || {};
           const v = d.verdict || {};
           return (
             <tr
               key={d.artifact_id}
               className={d.artifact_id === selected ? "on" : ""}
+              style={{ "--delay": `${Math.min(i, 14) * 25}ms` }}
               onClick={() => onSelect(d.artifact_id)}
             >
               <td className="name" title={d.sha256}>{d.name}</td>
-              <td>
-                <span className={`chip verdict-${v.verdict}`}>{VERDICT_LABEL[v.verdict] || "—"}</span>
-              </td>
+              <td><VerdictChip verdict={v.verdict} /></td>
               <td>
                 <Badge kind={a.risk_band}>{a.risk_band || d.analysis_status}</Badge>
               </td>
@@ -342,7 +394,10 @@ function Drawer({ driver, onClose }) {
 
       <section className={`verdict-card verdict-${v.verdict}`}>
         <div className="verdict-line">
-          <strong>{VERDICT_LABEL[v.verdict] || "No verdict"}</strong>
+          <strong>
+            <span className="chip-icon" aria-hidden="true">{VERDICT_ICON[v.verdict]}</span>
+            {VERDICT_LABEL[v.verdict] || "No verdict"}
+          </strong>
           {v.confidence != null && <span>confidence {Math.round(v.confidence * 100)}%</span>}
           <span className="muted">{v.source === "llm" ? `LLM · ${v.model}` : "deterministic"}</span>
         </div>
@@ -400,12 +455,49 @@ function Drawer({ driver, onClose }) {
   );
 }
 
+/* ---- landing ------------------------------------------------------ */
+
+/** Shown before anything is selected. Carries the running totals so the first
+ *  screen says what the tool has already looked at. */
+function Landing({ stats }) {
+  return (
+    <div className="placeholder landing">
+      <div className="landing-mark" aria-hidden="true">
+        <span className="sweep" />
+        <span className="core">◆</span>
+      </div>
+      <h2>Start a scan or pick one from the list</h2>
+      <p className="muted">
+        Upload a driver, installer or archive. Guardian recursively unpacks it, finds every kernel
+        driver, and ranks them by evidence-backed BYOVD risk.
+      </p>
+      {stats && (
+        <div className="tile-row landing-stats">
+          <div className="tile"><span className="tile-value"><Counter value={stats.driver_candidates} /></span>
+            <span className="tile-label">Drivers seen</span></div>
+          <div className="tile"><span className="tile-value"><Counter value={stats.unique_blobs} /></span>
+            <span className="tile-label">Unique blobs</span></div>
+          <div className="tile"><span className="tile-value"><Counter value={stats.artifacts} /></span>
+            <span className="tile-label">Artifacts</span></div>
+          <div className="tile"><span className="tile-value">
+            <Counter value={Object.values(stats.jobs || {}).reduce((s, n) => s + n, 0)} /></span>
+            <span className="tile-label">Scans run</span></div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ---- app ---------------------------------------------------------- */
 
 export default function App() {
+  const [theme, toggleTheme] = useTheme();
   const [config, setConfig] = useState(null);
+  const [stats, setStats] = useState(null);
   const [jobs, setJobs] = useState([]);
+  const [view, setView] = useState("triage");
   const [jobId, setJobId] = useState(null);
+  const [tab, setTab] = useState("drivers");
   const [job, setJob] = useState(null);
   const [events, setEvents] = useState([]);
   const [report, setReport] = useState(null);
@@ -417,6 +509,7 @@ export default function App() {
 
   useEffect(() => {
     api.config().then(setConfig).catch(() => {});
+    api.dashboard().then(setStats).catch(() => {});
     refreshJobs();
   }, [refreshJobs]);
 
@@ -424,15 +517,18 @@ export default function App() {
   useEffect(() => {
     const sync = () => {
       const h = readHash();
-      setJobId(h.job);
-      setDriverId(h.driver);
+      setView(h.view);
+      setJobId(h.job ?? null);
+      setDriverId(h.driver ?? null);
+      setTab(h.tab || "drivers");
     };
     sync();
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
   }, []);
-  const selectJob = (id) => writeHash(id, null);
-  const selectDriver = (id) => writeHash(jobId, id);
+  const selectJob = (id) => writeHash(id, null, "drivers");
+  const selectDriver = (id) => writeHash(jobId, id, tab);
+  const selectTab = (next) => writeHash(jobId, driverId, next);
 
   // Keep the scan list live while anything is queued or running.
   const busy = jobs.some((j) => j.status === "running" || j.status === "queued");
@@ -465,6 +561,7 @@ export default function App() {
         if (j.status === "completed" || j.status === "failed") {
           if (j.status === "completed") setReport(await api.report(jobId));
           refreshJobs();
+          api.dashboard().then(setStats).catch(() => {});
           return;
         }
         setTimeout(tick, 1000);
@@ -480,9 +577,10 @@ export default function App() {
 
   const drivers = report?.driver_assessments || [];
   const selectedDriver = drivers.find((d) => d.artifact_id === driverId) || null;
+  const showDrawer = view === "triage" && selectedDriver;
 
   return (
-    <div className={selectedDriver ? "layout with-drawer" : "layout"}>
+    <div className={showDrawer ? "layout with-drawer" : "layout"}>
       <nav className="sidebar">
         <div className="brand">
           <span className="logo" aria-hidden="true">◆</span>
@@ -490,7 +588,20 @@ export default function App() {
             <h1>Driver Guardian</h1>
             <p className="muted">Vulnerable-driver triage</p>
           </div>
+          <button className="ghost theme-toggle" onClick={toggleTheme}
+                  aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+                  title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}>
+            {theme === "dark" ? "☀" : "☾"}
+          </button>
         </div>
+
+        <div className="viewnav" role="tablist">
+          <button className={view === "triage" ? "on" : ""}
+                  onClick={() => writeHash(jobId, driverId, tab)}>Triage</button>
+          <button className={view === "accuracy" ? "on" : ""}
+                  onClick={() => { window.location.hash = "#/accuracy"; }}>Accuracy</button>
+        </div>
+
         <h2 className="section-title">New scan</h2>
         <ScanForm ghidraAvailable={config?.ghidra_available} onStarted={(id) => { selectJob(id); refreshJobs(); }} />
         <h2 className="section-title">
@@ -499,8 +610,12 @@ export default function App() {
         <JobList jobs={jobs} selected={jobId} onSelect={selectJob} />
         {config && (
           <footer className="env">
-            <span>Ghidra: {config.ghidra_available ? "available" : "not found"}</span>
             <span>
+              <i className={`led ${config.ghidra_available ? "led-on" : "led-off"}`} aria-hidden="true" />
+              Ghidra: {config.ghidra_available ? "available" : "not found"}
+            </span>
+            <span>
+              <i className={`led ${config.llm_configured ? "led-on" : "led-off"}`} aria-hidden="true" />
               Verdict: {config.llm_configured ? `LLM (${config.llm_provider})` : "deterministic"}
             </span>
           </footer>
@@ -509,41 +624,52 @@ export default function App() {
 
       <main className="main">
         {error && <p className="banner error" onClick={() => setError("")}>{error}</p>}
-        {!jobId && (
-          <div className="placeholder">
-            <h2>Start a scan or pick one from the list</h2>
-            <p className="muted">
-              Upload a driver, installer or archive. Guardian recursively unpacks it, finds every kernel
-              driver, and ranks them by evidence-backed BYOVD risk.
-            </p>
-          </div>
-        )}
-        {job && (
+
+        {view === "accuracy" ? <Accuracy /> : (
           <>
-            <header className="main-head">
-              <div>
-                <h2>{job.input_name}</h2>
-                <p className="muted">{job.input_path}</p>
-              </div>
-              {report && (
-                <a className="ghost-btn" href={`/api/jobs/${job.id}/report.md`} target="_blank" rel="noreferrer">
-                  Markdown report
-                </a>
-              )}
-            </header>
-            {!report && <Progress job={job} events={events} />}
-            {job.status === "failed" && <p className="banner error">Scan failed: {job.error}</p>}
-            {report && (
+            {!jobId && <Landing stats={stats} />}
+            {job && (
               <>
-                <Summary report={report} />
-                <DriverTable drivers={drivers} selected={driverId} onSelect={selectDriver} />
+                <header className="main-head">
+                  <div>
+                    <h2>{job.input_name}</h2>
+                    <p className="muted">{job.input_path}</p>
+                  </div>
+                  {report && (
+                    <a className="ghost-btn" href={`/api/jobs/${job.id}/report.md`} target="_blank" rel="noreferrer">
+                      Markdown report
+                    </a>
+                  )}
+                </header>
+                {!report && job.status !== "failed" && <Progress job={job} events={events} />}
+                {job.status === "failed" && (
+                  <>
+                    <p className="banner error">Scan failed: {job.error}</p>
+                    <Progress job={job} events={events} />
+                  </>
+                )}
+                {report && (
+                  <>
+                    <div className="tabs" role="tablist">
+                      <button className={tab === "drivers" ? "on" : ""}
+                              onClick={() => selectTab("drivers")}>
+                        Drivers <span className="count">{drivers.length}</span>
+                      </button>
+                      <button className={tab === "metrics" ? "on" : ""}
+                              onClick={() => selectTab("metrics")}>Metrics</button>
+                    </div>
+                    {tab === "metrics"
+                      ? <Metrics report={report} />
+                      : <DriverTable drivers={drivers} selected={driverId} onSelect={selectDriver} />}
+                  </>
+                )}
               </>
             )}
           </>
         )}
       </main>
 
-      <Drawer driver={selectedDriver} onClose={() => selectDriver(null)} />
+      {showDrawer && <Drawer driver={selectedDriver} onClose={() => selectDriver(null)} />}
     </div>
   );
 }

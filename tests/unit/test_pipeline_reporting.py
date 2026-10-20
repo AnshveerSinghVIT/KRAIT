@@ -128,3 +128,36 @@ def test_report_rejects_unknown_job_and_scan_rejects_missing_input(store, cfg, t
     with pytest.raises(FileNotFoundError, match="does not exist"):
         run_scan(tmp_path / "missing.sys", store=store, cfg=cfg)
     assert store.list_jobs() == []
+
+
+def test_report_metrics_summarise_the_same_drivers_the_report_lists(store, cfg, tmp_path, pe_bytes):
+    """The metrics block must be derived from the report's own drivers.
+
+    The UI shows these numbers beside the driver table, so a count that does
+    not match the table would be a lie told confidently.
+    """
+    source = tmp_path / "pkg"
+    source.mkdir()
+    (source / "driver.sys").write_bytes(pe_bytes(subsystem=1))
+
+    report = build_report(store, run_scan(source, store=store, cfg=cfg))
+    metrics = report["summary"]["metrics"]
+    drivers = report["driver_assessments"]
+
+    assert metrics["drivers"] == len(drivers)
+    assert metrics["decided"] + report["summary"]["verdicts"].get("inconclusive", 0) == len(drivers)
+    assert sum(metrics["findings_by_tier"].values()) == report["summary"]["finding_count"]
+    assert sum(metrics["findings_by_category"].values()) == report["summary"]["finding_count"]
+    # Decisiveness is a share of the drivers, so it stays inside [0, 1].
+    assert metrics["decisiveness"] is None or 0.0 <= metrics["decisiveness"] <= 1.0
+
+
+def test_report_metrics_on_an_empty_scan_do_not_divide_by_zero(store, cfg, tmp_path):
+    source = tmp_path / "empty"
+    source.mkdir()
+    (source / "notes.txt").write_text("no drivers here", encoding="utf-8")
+
+    metrics = build_report(store, run_scan(source, store=store, cfg=cfg))["summary"]["metrics"]
+    assert metrics["drivers"] == 0
+    assert metrics["decisiveness"] is None
+    assert metrics["risk_score"] == {"max": None, "mean": None}

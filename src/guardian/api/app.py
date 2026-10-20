@@ -7,6 +7,7 @@ The built React frontend (frontend/dist) is served at the root when present.
 """
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
@@ -72,6 +73,51 @@ def create_app(cfg: Optional[Config] = None, *, serve_frontend: bool = True) -> 
     @app.get("/api/dashboard")
     def dashboard(s: Store = Depends(store)) -> dict:
         return s.dashboard_counts()
+
+    def _benchmark_dir() -> Path:
+        return cfg.work_dir / "benchmarks"
+
+    @app.get("/api/benchmarks")
+    def benchmarks() -> list:
+        """Index the benchmark runs on disk, newest first.
+
+        Benchmarks are produced by the CLI (`guardian benchmark`), not by the
+        API, so this only reads what is already there. The headline numbers are
+        lifted out so the UI can list runs without fetching each one.
+        """
+        out = []
+        for path in sorted(_benchmark_dir().glob("**/benchmark-*.json"), reverse=True):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue  # a partially written or hand-edited file is skipped, not fatal
+            out.append({
+                "id": path.stem,
+                "run": path.parent.name,
+                "modified": path.stat().st_mtime,
+                "job_id": data.get("job_id"),
+                "labelled": data.get("labelled"),
+                "inconclusive": data.get("inconclusive"),
+                "abstention_rate": data.get("abstention_rate"),
+                "strict": data.get("strict"),
+                "decided": data.get("decided"),
+            })
+        out.sort(key=lambda r: r["modified"], reverse=True)
+        return out
+
+    @app.get("/api/benchmarks/{benchmark_id}")
+    def benchmark(benchmark_id: str) -> dict:
+        """One full benchmark result, including the per-driver table."""
+        # Resolve by matching the indexed files rather than joining user input
+        # into a path, so no request can escape the benchmark directory.
+        for path in _benchmark_dir().glob("**/benchmark-*.json"):
+            if path.stem == benchmark_id:
+                try:
+                    return json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as e:
+                    raise HTTPException(status_code=500,
+                                        detail=f"unreadable benchmark: {type(e).__name__}") from None
+        raise HTTPException(status_code=404, detail=f"no such benchmark: {benchmark_id}")
 
     @app.get("/api/jobs")
     def jobs(limit: int = 50, s: Store = Depends(store)) -> list:

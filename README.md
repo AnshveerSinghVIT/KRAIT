@@ -77,6 +77,47 @@ guardian report <job_id>                             # regenerate a report
 
 Reports are written to `work\reports\` (gitignored).
 
+### The web UI
+
+`guardian serve` has two views:
+
+- **Triage** — the scan list, the ranked driver table, and a per-scan
+  **Metrics** tab: verdict distribution, the confidence ladder (how many
+  findings reached each tier), which capabilities turned up, the evidence
+  behind the verdicts, and how decisive the run was.
+- **Accuracy** — the benchmark results from `work\benchmarks\`, with the
+  confusion matrix and all three counting modes (strict / lenient / decided
+  only). Empty until you run `guardian benchmark`.
+
+Light and dark themes; the toggle is next to the title. Every chart has a
+matching data table for screen readers, and all motion is disabled under
+`prefers-reduced-motion`.
+
+### Building a labelled corpus
+
+`benchmarks/fetch_corpus.py` builds the corpus the benchmark scores against,
+from two public sources, so the result is reproducible:
+
+```powershell
+python benchmarks/fetch_corpus.py --positives 30 --negatives 40
+```
+
+- **Positives** come from [LOLDrivers](https://www.loldrivers.io/), selected to
+  span capability families (physical memory, MSR, port I/O, process control, …)
+  rather than whichever entries come first. Selection is seeded, so the same
+  `--seed` rebuilds the same corpus.
+- **Negatives** are Microsoft inbox drivers, located through
+  [Winbindex](https://winbindex.m417z.com) and downloaded from Microsoft's
+  public symbol server.
+
+Every download is hash-verified and `benchmarks/labels.local.csv` is keyed by
+the SHA-256 actually computed from the bytes on disk. Samples land in
+`benchmarks/corpus/` (gitignored).
+
+> The positives are real vulnerable and malicious Windows kernel drivers. The
+> tool only ever reads them, but keep them on a machine where they cannot be
+> loaded, and do not copy them to a Windows host.
+
 ## Repository layout
 
 | Path | What |
@@ -88,7 +129,7 @@ Reports are written to `work\reports\` (gitignored).
 | `src/guardian/verdict/` | evidence bundle, LLM providers, citation validator, deterministic fallback |
 | `src/guardian/pipeline.py`, `storage/` | scan orchestration, SQLite manifest and analysis cache |
 | `src/guardian/api/`, `frontend/` | FastAPI backend and React UI |
-| `src/guardian/benchmark.py`, `benchmarks/` | labelled-corpus accuracy measurement |
+| `src/guardian/benchmark.py`, `benchmarks/` | labelled-corpus accuracy measurement; `fetch_corpus.py` builds the corpus |
 | `tests/` | unit and integration tests |
 
 ## Testing

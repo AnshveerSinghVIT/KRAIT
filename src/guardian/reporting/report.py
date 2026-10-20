@@ -134,6 +134,78 @@ def job_outcome(store: Store, job: dict) -> dict:
     return {"drivers": len(drivers), "verdicts": dict(verdicts)}
 
 
+def _metrics(candidates: list[dict], analyses: dict[str, dict]) -> dict:
+    """Scan-level measurements for the UI's metrics view.
+
+    All of it is derived from the same per-driver records the report already
+    carries, so a number shown in the UI can always be traced to a driver and
+    its evidence. Nothing here re-runs analysis.
+
+    ``decisiveness`` is the share of drivers the tool actually committed on
+    (verdict other than inconclusive). It is the honest counterpart to any
+    precision figure: a tool that abstains on everything has perfect precision
+    and no value.
+    """
+    tiers: Counter = Counter()
+    categories: Counter = Counter()
+    evidence_kinds: Counter = Counter()
+    severities: Counter = Counter()
+    scores: list[int] = []
+    exposed = path_evidence = cited = 0
+
+    for candidate in candidates:
+        assessment = candidate.get("assessment") or {}
+        verdict = candidate.get("verdict") or {}
+        if assessment.get("exposes_interface"):
+            exposed += 1
+        if verdict.get("cited_evidence_ids"):
+            cited += 1
+        score = assessment.get("risk_score")
+        if isinstance(score, (int, float)):
+            scores.append(int(score))
+        has_path = False
+        for finding in assessment.get("findings") or []:
+            tiers[finding.get("tier", "unknown")] += 1
+            categories[finding.get("category", "unknown")] += 1
+            severities[finding.get("severity", "unknown")] += 1
+            for item in finding.get("evidence") or []:
+                kind = item.get("kind", "unknown")
+                evidence_kinds[kind] += 1
+                if kind == "ghidra":
+                    has_path = True
+        path_evidence += int(has_path)
+
+    durations = [row["duration_s"] for row in analyses.values()
+                 if row.get("duration_s") is not None]
+    decided = sum(n for verdict, n in Counter(
+        (c.get("verdict") or {}).get("verdict") for c in candidates).items()
+        if verdict in ("vulnerable", "not_vulnerable"))
+    drivers = len(candidates)
+
+    return {
+        "drivers": drivers,
+        "decided": decided,
+        "decisiveness": round(decided / drivers, 4) if drivers else None,
+        "exposed_interface": exposed,
+        "with_path_evidence": path_evidence,
+        "with_cited_evidence": cited,
+        "findings_by_tier": dict(sorted(tiers.items(), key=lambda kv: -kv[1])),
+        "findings_by_category": dict(sorted(categories.items(), key=lambda kv: -kv[1])),
+        "findings_by_severity": dict(sorted(severities.items(),
+                                            key=lambda kv: BAND_ORDER.get(kv[0], 99))),
+        "evidence_by_kind": dict(sorted(evidence_kinds.items(), key=lambda kv: -kv[1])),
+        "risk_score": {
+            "max": max(scores) if scores else None,
+            "mean": round(sum(scores) / len(scores), 1) if scores else None,
+        },
+        "analysis_seconds": {
+            "total": round(sum(durations), 2) if durations else None,
+            "slowest": round(max(durations), 2) if durations else None,
+            "mean": round(sum(durations) / len(durations), 2) if durations else None,
+        },
+    }
+
+
 def build_report(store: Store, job_id: str) -> dict:
     """Build a complete report for ``job_id`` from persisted manifest data.
 
@@ -232,6 +304,7 @@ def build_report(store: Store, job_id: str) -> dict:
             "finding_count": finding_count,
             "verdicts": dict(sorted(verdicts.items())),
             "verdict_sources": dict(sorted(verdict_sources.items())),
+            "metrics": _metrics(candidates, analyses),
         },
         "driver_assessments": candidates,
         "artifacts": records,

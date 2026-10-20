@@ -1,5 +1,16 @@
-/* Driver Guardian — light, split-screen triage console.
-   Layout: sidebar (scan + history) | main (job + ranked drivers) | drawer (details). */
+/* Driver Guardian — split-screen triage console, light and dark.
+   Layout: sidebar (scan + history) | main (job + ranked drivers) | drawer (details).
+
+   Colour is organised by the job it does, not by decoration:
+     --critical/high/medium/low  severity bands (UI chrome)
+     --v-*                       verdict *status* colours; fixed in both themes,
+                                 always paired with an icon and a label because
+                                 the amber and red steps fall below 3:1 on white
+     --tier-1..5                 one hue stepped light→dark for the confidence
+                                 ladder, an ordinal scale; each mode's steps are
+                                 chosen for that surface, not flipped
+   Both dark blocks are declared: the media query covers the OS setting, the
+   [data-theme] scope covers the in-app toggle, and the toggle wins either way. */
 :root {
   --bg: #f6f7f9;
   --panel: #ffffff;
@@ -19,11 +30,87 @@
   --low-soft: #e4f3ea;
   --info: #5d6b7a;
   --info-soft: #eef1f5;
+
+  /* verdict status marks (fixed palette, never themed) */
+  --v-vulnerable: #d03b3b;
+  --v-inconclusive: #fab219;
+  --v-not_vulnerable: #0ca30c;
+
+  /* ordinal tier ramp, validated on a white surface */
+  --tier-1: #86b6ef;
+  --tier-2: #5598e7;
+  --tier-3: #2a78d6;
+  --tier-4: #1c5cab;
+  --tier-5: #104281;
+
+  --grid: #e8ebef;
+  --shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 8px 24px rgba(16, 24, 40, 0.06);
   --radius: 8px;
-  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  color-scheme: light;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   font-size: 14px;
   color: var(--text);
   background: var(--bg);
+}
+
+/* Dark steps are selected for the dark surface (#15171c), not inverted. */
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    --bg: #0f1115;
+    --panel: #15171c;
+    --sidebar: #12141a;
+    --border: #262a33;
+    --text: #e7ecf3;
+    --muted: #98a2b3;
+    --accent: #78a9ff;
+    --accent-soft: #1b2740;
+    --critical: #ff8d84;
+    --critical-soft: #39201f;
+    --high: #f0a06a;
+    --high-soft: #35251a;
+    --medium: #e8c164;
+    --medium-soft: #332a17;
+    --low: #6fd49b;
+    --low-soft: #15291f;
+    --info: #98a2b3;
+    --info-soft: #1c2029;
+    --tier-1: #9ec5f4;
+    --tier-2: #6da7ec;
+    --tier-3: #3987e5;
+    --tier-4: #256abf;
+    --tier-5: #184f95;
+    --grid: #232832;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.5), 0 8px 24px rgba(0, 0, 0, 0.45);
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f1115;
+  --panel: #15171c;
+  --sidebar: #12141a;
+  --border: #262a33;
+  --text: #e7ecf3;
+  --muted: #98a2b3;
+  --accent: #78a9ff;
+  --accent-soft: #1b2740;
+  --critical: #ff8d84;
+  --critical-soft: #39201f;
+  --high: #f0a06a;
+  --high-soft: #35251a;
+  --medium: #e8c164;
+  --medium-soft: #332a17;
+  --low: #6fd49b;
+  --low-soft: #15291f;
+  --info: #98a2b3;
+  --info-soft: #1c2029;
+  --tier-1: #9ec5f4;
+  --tier-2: #6da7ec;
+  --tier-3: #3987e5;
+  --tier-4: #256abf;
+  --tier-5: #184f95;
+  --grid: #232832;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.5), 0 8px 24px rgba(0, 0, 0, 0.45);
+  color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
@@ -239,3 +326,280 @@ table.drivers { width: 100%; border-collapse: collapse; background: var(--panel)
 }
 .ev-cited { font-size: 10px; font-weight: 600; color: var(--accent); text-transform: uppercase; letter-spacing: 0.05em; }
 button.link.more { margin-top: 6px; padding: 0; font-size: 12px; }
+
+/* =====================================================================
+   Metrics, accuracy and motion
+   Every animation below is an entrance or a state change, never a loop
+   that competes with the data, and all of them are switched off under
+   prefers-reduced-motion at the end of this file.
+   ===================================================================== */
+
+/* ---- shared motion ---- */
+@keyframes fade-up { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes grow-x { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+@keyframes pulse-ring { 0% { box-shadow: 0 0 0 0 var(--accent-soft); } 70% { box-shadow: 0 0 0 7px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+@keyframes sweep { to { transform: rotate(360deg); } }
+@keyframes shimmer { to { background-position: 200% 0; } }
+@keyframes slide-in-right { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: none; } }
+
+/* ---- view navigation & tabs ---- */
+.viewnav { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin: 4px 0 2px; }
+.viewnav button {
+  border: 1px solid var(--border); background: var(--panel); color: var(--muted);
+  border-radius: 6px; padding: 7px; font: inherit; cursor: pointer; transition: color 0.15s, border-color 0.15s;
+}
+.viewnav button.on { color: var(--accent); border-color: var(--accent); font-weight: 600; background: var(--accent-soft); }
+
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); margin-bottom: 16px; }
+.tabs button {
+  position: relative; border: 0; background: none; font: inherit; color: var(--muted);
+  padding: 9px 14px; cursor: pointer; border-radius: 6px 6px 0 0;
+}
+.tabs button:hover { color: var(--text); }
+.tabs button.on { color: var(--accent); font-weight: 600; }
+/* The underline slides in rather than snapping, so switching tabs reads as one object moving. */
+.tabs button.on::after {
+  content: ""; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 2px;
+  background: var(--accent); border-radius: 2px 2px 0 0;
+  animation: grow-x 0.22s ease-out; transform-origin: left;
+}
+.tabs .count {
+  font-size: 11px; font-weight: 600; background: var(--info-soft); color: var(--muted);
+  border-radius: 9px; padding: 1px 6px; margin-left: 6px; font-variant-numeric: tabular-nums;
+}
+.tabs button.on .count { background: var(--accent-soft); color: var(--accent); }
+
+/* ---- status LED in the sidebar footer ---- */
+.led { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; background: var(--muted); }
+.led-on { background: var(--v-not_vulnerable); }
+.led-off { background: var(--border); border: 1px solid var(--muted); }
+
+.theme-toggle { margin-left: auto; line-height: 1; padding: 5px 8px; }
+
+/* ---- stat tiles ---- */
+.tile-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 10px; margin-bottom: 16px; }
+.tile {
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 12px 14px; display: flex; flex-direction: column; gap: 2px; min-width: 0;
+  animation: fade-up 0.4s ease-out both; animation-delay: var(--delay, 0ms);
+}
+.tile-value { font-size: 24px; font-weight: 600; line-height: 1.15; }
+.tile-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.tile-hint { font-size: 11px; color: var(--muted); margin-top: 4px; line-height: 1.4; }
+/* A tone tints the left edge only: the number itself stays in ink. */
+.tile-critical { border-left: 3px solid var(--v-vulnerable); }
+.tile-warning { border-left: 3px solid var(--v-inconclusive); }
+
+/* ---- cards ---- */
+.metric-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+.card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 14px 16px; min-width: 0; animation: fade-up 0.4s ease-out both;
+}
+.card-wide { grid-column: 1 / -1; }
+.card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 12px; }
+.card-head h3 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+.card-note { font-size: 11px; color: var(--muted); }
+.card-foot { font-size: 12px; color: var(--muted); line-height: 1.5; margin: 10px 0 0; }
+.card-foot strong { color: var(--text); }
+
+/* ---- chart surface & tooltip ---- */
+.chart { position: relative; }
+.viz-tip {
+  position: absolute; transform: translate(-50%, -140%); pointer-events: none; z-index: 5;
+  background: var(--text); color: var(--panel); font-size: 11px; line-height: 1.35;
+  padding: 5px 8px; border-radius: 5px; max-width: 260px; box-shadow: var(--shadow);
+}
+
+/* ---- stacked status bar (verdicts) ---- */
+.stackbar {
+  display: flex; gap: 2px; height: 30px; border-radius: 5px; overflow: hidden;
+  background: var(--grid); margin-bottom: 10px;
+}
+.stackbar .seg {
+  width: var(--pct); display: grid; place-items: center; min-width: 3px; cursor: default;
+  animation: grow-x 0.5s cubic-bezier(0.22, 1, 0.36, 1) both; transform-origin: left;
+  transition: filter 0.15s;
+}
+.stackbar .seg:hover { filter: brightness(1.08); }
+.stackbar .seg:first-child { border-radius: 5px 0 0 5px; }
+.stackbar .seg:last-child { border-radius: 0 5px 5px 0; }
+.seg-vulnerable { background: var(--v-vulnerable); }
+.seg-inconclusive { background: var(--v-inconclusive); }
+.seg-not_vulnerable { background: var(--v-not_vulnerable); }
+/* Direct label sits on the fill, so it needs its own contrast, not a token. */
+.seg-label { font-size: 12px; font-weight: 600; color: #fff; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35); }
+.seg-inconclusive .seg-label { color: #3d2c00; text-shadow: none; }
+
+.legend { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; }
+.legend li { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+.legend strong { color: var(--text); font-variant-numeric: tabular-nums; }
+.legend-zero { opacity: 0.5; }
+.legend .dot { font-size: 10px; line-height: 1; }
+.dot-vulnerable { color: var(--v-vulnerable); }
+.dot-inconclusive { color: var(--v-inconclusive); }
+.dot-not_vulnerable { color: var(--v-not_vulnerable); }
+.legend .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+.legend-tiers { margin-top: 12px; }
+
+/* ---- horizontal bars (tiers, capabilities) ---- */
+.hbars { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 7px; }
+.hbars li {
+  display: grid; grid-template-columns: 112px minmax(0, 1fr) 34px; gap: 10px; align-items: center;
+  animation: fade-up 0.35s ease-out both; animation-delay: var(--delay, 0ms);
+}
+.hbars-wide li { grid-template-columns: 148px minmax(0, 1fr) 34px; }
+.hbar-label { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hbar-track { display: block; background: var(--grid); border-radius: 4px; height: 18px; }
+.hbar-fill, .hbar-stack {
+  display: block; width: var(--pct); height: 100%; border-radius: 0 4px 4px 0; min-width: 2px;
+  animation: grow-x 0.55s cubic-bezier(0.22, 1, 0.36, 1) both; transform-origin: left;
+  animation-delay: var(--delay, 0ms);
+}
+.hbar-stack { display: flex; gap: 2px; background: none; }
+.stack-seg { width: var(--share); min-width: 2px; }
+.hbar-stack .stack-seg:last-child { border-radius: 0 4px 4px 0; }
+.hbar-value { font-size: 12px; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+/* One ramp, used by both charts, so a shade means the same thing on the page. */
+[data-tier="1"] { background: var(--tier-1); }
+[data-tier="2"] { background: var(--tier-2); }
+[data-tier="3"] { background: var(--tier-3); }
+[data-tier="4"] { background: var(--tier-4); }
+[data-tier="5"] { background: var(--tier-5); }
+.hbar-fill:hover, .stack-seg:hover { filter: brightness(1.1); }
+
+/* ---- meters ---- */
+.meter { margin-top: 14px; }
+.meter-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12px; margin-bottom: 5px; }
+.meter-num { color: var(--muted); font-variant-numeric: tabular-nums; }
+.meter-track { display: block; height: 7px; border-radius: 4px; background: var(--grid); overflow: hidden; }
+.meter-fill {
+  display: block; width: var(--pct); height: 100%; background: var(--accent); border-radius: 4px;
+  animation: grow-x 0.6s cubic-bezier(0.22, 1, 0.36, 1) both; transform-origin: left;
+}
+.meter-hint { font-size: 11px; color: var(--muted); line-height: 1.45; margin: 6px 0 0; }
+
+/* ---- mini tiles (evidence mix) ---- */
+.mini-tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.mini { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
+.mini-value { display: block; font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.mini-label { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+
+/* ---- data tables (the accessible view of every chart) ---- */
+.tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; margin-top: 10px; }
+.viz-table { width: 100%; border-collapse: collapse; font-size: 12px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); }
+.viz-table caption { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); padding: 8px 10px; }
+.viz-table th, .viz-table td { padding: 5px 10px; border-top: 1px solid var(--border); text-align: left; }
+.viz-table th { color: var(--muted); font-weight: 600; }
+.viz-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* ---- pipeline stepper ---- */
+.stepper { list-style: none; margin: 0 0 14px; padding: 0; display: flex; gap: 8px; flex-wrap: wrap; }
+.step { display: flex; align-items: center; gap: 8px; flex: 1 1 150px; min-width: 0; }
+.step-dot {
+  flex: none; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center;
+  font-size: 11px; font-weight: 600; background: var(--info-soft); color: var(--muted);
+  border: 1px solid var(--border);
+}
+.step-text { display: flex; flex-direction: column; min-width: 0; font-size: 12px; }
+.step-text strong { font-size: 12px; }
+.step-text .muted { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step-done .step-dot { background: var(--low-soft); color: var(--low); border-color: transparent; }
+.step-active .step-dot {
+  background: var(--accent); color: #fff; border-color: transparent;
+  animation: pulse-ring 1.6s ease-out infinite;
+}
+.step-failed .step-dot { background: var(--critical-soft); color: var(--critical); border-color: transparent; }
+.step-todo { opacity: 0.55; }
+
+/* A moving hairline under a running scan: the one looping animation, and it
+   carries real information (the scan is still alive). */
+.progress { position: relative; overflow: hidden; }
+.progress::after {
+  content: ""; position: absolute; inset: 0 0 auto; height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  background-size: 50% 100%; animation: shimmer 1.4s linear infinite;
+}
+.event-log li { animation: slide-in-right 0.3s ease-out both; }
+
+/* ---- landing ---- */
+.landing-mark { position: relative; width: 74px; height: 74px; margin: 0 auto 18px; display: grid; place-items: center; }
+.landing-mark .core { font-size: 26px; color: var(--accent); }
+.landing-mark .sweep {
+  position: absolute; inset: 0; border-radius: 50%;
+  border: 1px solid var(--border);
+  background: conic-gradient(from 0deg, transparent 0 70%, var(--accent-soft) 85%, transparent 100%);
+  animation: sweep 4.5s linear infinite;
+}
+.landing-stats { margin-top: 22px; }
+.landing-stats .tile { text-align: center; align-items: center; }
+.cmd {
+  text-align: left; background: var(--sidebar); border: 1px solid var(--border); border-radius: 6px;
+  padding: 10px 12px; font-size: 12px; overflow-x: auto; line-height: 1.6;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+/* ---- accuracy view ---- */
+.acc-head { display: flex; gap: 14px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 6px; }
+.acc-head .segmented { width: auto; display: flex; }
+.acc-head .segmented button { padding: 6px 12px; white-space: nowrap; }
+.field.inline { flex: 1 1 260px; }
+.acc-mode-note { margin: 0 0 14px; }
+.acc-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); gap: 10px; }
+.acc-metric { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px; text-align: center; }
+.acc-metric-value { display: block; font-size: 19px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.acc-metric-label { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+
+.confusion { border-collapse: collapse; width: 100%; font-size: 12px; }
+.confusion caption { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); padding-bottom: 8px; }
+.confusion th { color: var(--muted); font-weight: 600; text-align: left; padding: 6px 8px; }
+.confusion thead th { text-align: center; }
+.confusion .cm { text-align: center; padding: 12px 8px; border-radius: 6px; font-size: 17px; }
+.confusion .cm-good { background: var(--low-soft); color: var(--low); }
+.confusion .cm-bad { background: var(--critical-soft); color: var(--critical); }
+.confusion .cm strong { font-variant-numeric: tabular-nums; }
+
+.label-vulnerable { background: var(--critical-soft); color: var(--critical); border-color: transparent; }
+.label-benign { background: var(--low-soft); color: var(--low); border-color: transparent; }
+.acc-table tbody tr { cursor: default; }
+.row-wrong { background: var(--critical-soft); }
+.warn-mark { color: var(--critical); margin-right: 5px; }
+
+.chip-icon { font-size: 9px; margin-right: 5px; vertical-align: 1px; }
+.dz-icon { font-size: 18px; color: var(--accent); line-height: 1; }
+
+/* ---- loading placeholder ---- */
+.skeleton-block {
+  height: 180px; border-radius: var(--radius); border: 1px solid var(--border);
+  background: linear-gradient(90deg, var(--panel) 25%, var(--sidebar) 37%, var(--panel) 63%);
+  background-size: 400% 100%; animation: shimmer 1.3s ease-in-out infinite;
+}
+
+/* ---- entrance animations on existing components ---- */
+.drawer { animation: slide-in-right 0.26s ease-out both; }
+.drivers tbody tr { animation: fade-up 0.3s ease-out both; animation-delay: var(--delay, 0ms); }
+.job-list li { animation: fade-up 0.3s ease-out both; animation-delay: var(--delay, 0ms); }
+.metrics, .accuracy { animation: fade-up 0.3s ease-out both; }
+button.primary { transition: background 0.15s, transform 0.08s; }
+button.primary:not(:disabled):active { transform: translateY(1px); }
+.tile:hover, .card:hover { box-shadow: var(--shadow); }
+.tile, .card { transition: box-shadow 0.18s; }
+
+@media (max-width: 760px) {
+  .mini-tiles { grid-template-columns: repeat(2, 1fr); }
+  .hbars li { grid-template-columns: 96px minmax(0, 1fr) 30px; }
+  .hbars-wide li { grid-template-columns: 110px minmax(0, 1fr) 30px; }
+  .metric-grid { grid-template-columns: 1fr; }
+}
+
+/* Motion is decoration here; the layout and every number must be identical
+   without it. Only the colour/positional end-states are kept. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+  .progress::after, .landing-mark .sweep { display: none; }
+}
+.confusion .cm-zero { background: var(--info-soft); color: var(--muted); }
