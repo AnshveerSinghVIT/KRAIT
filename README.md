@@ -69,6 +69,7 @@ guardian config      # shows whether Ghidra / 7-Zip / LLM were detected
 guardian scan C:\path\to\driver.sys                  # fast: static + YARA
 guardian scan C:\path\to\folder --mode deep          # + Ghidra code paths (~30 s/driver)
 guardian --llm gemini scan C:\path\to\driver.sys --mode deep   # + LLM verdict
+guardian --llm ollama scan C:\path\to\driver.sys --mode deep   # + local Ollama verdict
 guardian serve                                       # web UI at http://127.0.0.1:8077
 guardian benchmark <corpus> --labels labels.csv --mode deep    # accuracy vs ground truth
 guardian jobs                                        # recent scans
@@ -76,6 +77,12 @@ guardian report <job_id>                             # regenerate a report
 ```
 
 Reports are written to `work\reports\` (gitignored).
+
+For the local AI provider, install Ollama, then run `ollama pull qwen3:4b`.
+The web UI enables **Deep + AI** when it finds either a configured Gemini key
+or that local Ollama model. The AI sees the structured static and Ghidra
+evidence bundle, never the driver bytes. A requested deep scan now fails
+clearly if Ghidra is missing instead of silently becoming a fast scan.
 
 ### The web UI
 

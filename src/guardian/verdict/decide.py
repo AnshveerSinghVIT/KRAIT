@@ -17,7 +17,7 @@ from .prompt import build_messages
 from .providers import Provider, ProviderError, build_provider
 from .validator import validate
 
-VERDICT_VERSION = "2"
+VERDICT_VERSION = "9"
 
 # Capabilities whose exposure to user mode is almost definitionally the bug:
 # direct physical memory / hardware register / port / firmware access has no
@@ -111,6 +111,14 @@ def deterministic_verdict(assessment: dict) -> Verdict:
                    "binary, and no code-path evidence establishes reachability.")
 
 
+def _has_reviewed_detection(assessment: dict) -> bool:
+    return any(
+        f.get("tier") == "known_vulnerable"
+        and any(e.get("kind") == "yara" for e in f.get("evidence", []))
+        for f in assessment.get("findings", [])
+    )
+
+
 def decide(assessment: dict, cfg: Optional[Config] = None,
            provider: Optional[Provider] = None) -> Verdict:
     """Return the final verdict for one assessment dict."""
@@ -133,8 +141,28 @@ def decide(assessment: dict, cfg: Optional[Config] = None,
         return base
 
     result = validate(raw, allowed, finding_categories(assessment))
+    reviewed = _has_reviewed_detection(assessment)
+    has_unprotected_path = any(
+        p.get("from_dispatch") and not p.get("checks")
+        for f in assessment.get("findings", [])
+        for p in f.get("reachable_paths", [])
+    )
+    if result.valid and result.verdict == "vulnerable" and not (reviewed or has_unprotected_path):
+        result.valid = False
+        result.errors.append(
+            "vulnerable verdict has no reviewed detection or unprotected Ghidra dispatch path")
+    # Ghidra's call graph is an over-approximation: it records API reachability
+    # and recognized guard APIs, not data flow or whether an inline check
+    # dominates the call. Let the model abstain or clear routine paths instead
+    # of forcing every reachable API into a vulnerable verdict. A reviewed
+    # identity match remains an absolute veto on a clean result.
+    if result.valid and result.verdict == "not_vulnerable" and reviewed:
+        result.valid = False
+        result.errors.append(
+            "not_vulnerable verdict contradicts a reviewed known-vulnerable detection")
     if not result.valid:
         base.fallback_reason = "LLM verdict rejected: " + "; ".join(result.errors)
+        base.deterministic = base.as_dict()
         return base
 
     return Verdict(

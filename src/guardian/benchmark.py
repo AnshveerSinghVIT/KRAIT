@@ -99,6 +99,12 @@ class Metrics:
 @dataclass
 class BenchmarkResult:
     job_id: str
+    mode: str = "fast"
+    ai_requested: bool = False
+    ai_model: Optional[str] = None
+    ai_decisions: int = 0
+    ai_fallbacks: int = 0
+    ghidra_failures: int = 0
     labelled: int = 0
     unlabelled: int = 0
     inconclusive: int = 0
@@ -114,7 +120,11 @@ class BenchmarkResult:
 
     def as_dict(self) -> dict:
         return {
-            "job_id": self.job_id, "labelled": self.labelled, "unlabelled": self.unlabelled,
+            "job_id": self.job_id, "mode": self.mode,
+            "ai_requested": self.ai_requested, "ai_model": self.ai_model,
+            "ai_decisions": self.ai_decisions, "ai_fallbacks": self.ai_fallbacks,
+            "ghidra_failures": self.ghidra_failures,
+            "labelled": self.labelled, "unlabelled": self.unlabelled,
             "inconclusive": self.inconclusive, "abstention_rate": self.abstention_rate,
             "strict": self.strict.as_dict(), "lenient": self.lenient.as_dict(),
             "decided": self.decided.as_dict(),
@@ -136,6 +146,14 @@ def _tally(m: Metrics, truth_vuln: bool, predicted_vuln: bool) -> None:
 def score(report: dict, labels: dict, default_label: Optional[str] = None) -> BenchmarkResult:
     """Score a scan report's driver verdicts against ground-truth labels."""
     res = BenchmarkResult(job_id=report["job"]["id"])
+    analysis = ((report.get("job") or {}).get("stats") or {}).get("analysis") or {}
+    res.mode = "deep" if analysis.get("deep") else "fast"
+    res.ai_requested = bool(analysis.get("ai_requested"))
+    if analysis.get("ai_provider") and analysis.get("ai_model"):
+        res.ai_model = f"{analysis['ai_provider']}:{analysis['ai_model']}"
+    res.ai_decisions = int(analysis.get("ai_decisions", 0) or 0)
+    res.ai_fallbacks = int(analysis.get("ai_fallbacks", 0) or 0)
+    res.ghidra_failures = int(analysis.get("ghidra_failures", 0) or 0)
     used: set[str] = set()
     for d in report.get("driver_assessments", []):
         sha = (d.get("sha256") or "").lower()
@@ -149,6 +167,8 @@ def score(report: dict, labels: dict, default_label: Optional[str] = None) -> Be
         else:
             label, matched_by = default_label, ("default" if default_label else None)
         v = d.get("verdict") or {}
+        if v.get("source") == "llm" and v.get("model"):
+            res.ai_model = v["model"]
         a = d.get("assessment") or {}
         item = Item(name=d.get("name"), sha256=sha, label=label, verdict=v.get("verdict"),
                     source=v.get("source"), risk_band=a.get("risk_band"),
@@ -183,9 +203,14 @@ def render_markdown(res: BenchmarkResult) -> str:
         "# Driver Guardian benchmark",
         "",
         f"- Job: `{res.job_id}`",
+        f"- Mode: {res.mode}{' (Ghidra)' if res.mode == 'deep' else ' (static only)'}",
         f"- Labelled drivers scored: {res.labelled} (unlabelled skipped: {res.unlabelled})",
         f"- Inconclusive: {res.inconclusive}"
         + (f" ({res.abstention_rate:.1%} abstention)" if res.abstention_rate is not None else ""),
+        f"- AI verdicts: {res.ai_decisions} used; {res.ai_fallbacks} fell back to rules"
+        if res.ai_requested else "- AI verdicts: not requested",
+        f"- AI model: {res.ai_model}" if res.ai_model else "",
+        f"- Ghidra failures: {res.ghidra_failures}" if res.mode == "deep" else "",
         "",
         "| Metric set | TP | FP | TN | FN | Precision | Recall | F1 | Accuracy |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",

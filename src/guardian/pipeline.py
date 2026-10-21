@@ -7,6 +7,8 @@ engine change invalidates old results instead of silently reusing them.
 from __future__ import annotations
 
 import time
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -41,29 +43,37 @@ def static_cache_key(cfg: Optional[Config] = None,
 
 
 def _ghidra_evidence(store: Store, path: Path, sha256: str, cfg: Config) -> Optional[dict]:
-    """Return cached-or-fresh Ghidra path evidence for one driver, or None.
+    """Return cached-or-fresh Ghidra results, including failures, for one driver.
 
     Ghidra is expensive, so raw evidence is cached under its own stage keyed by
     the script/catalog version and reused across scans and across the static
-    cache key. A Ghidra failure returns None and is recorded, never raised.
+    cache key. A Ghidra failure is returned and recorded, never hidden.
     """
     from .ghidra import analyze  # lazy: avoids importing subprocess machinery in fast scans
     gkey = f"ghidra{GHIDRA_STAGE_VERSION}-cat{load_catalog().version}"
     cached = store.get_analysis(sha256, "ghidra", gkey)
-    if cached and cached["status"] == "ok":
-        return cached["result"]
+    if cached:
+        # Failed analyses are still useful results: the reason must appear in
+        # reports, and retrying the same deterministic failure on every scan
+        # only makes a deep batch slower.
+        if isinstance(cached.get("result"), dict):
+            return cached["result"]
+        if cached.get("status") == "error":
+            return {"ok": False, "available": False,
+                    "reason": cached.get("error") or "cached Ghidra analysis failed",
+                    "paths": [], "dispatch_routines": [], "dispatch_resolved": False}
     t0 = time.monotonic()
     g = analyze(path, cfg)
     store.put_analysis(sha256, "ghidra", gkey, "ok" if g.ok else "error",
                        g.as_dict(), error=g.reason if not g.ok else None,
                        duration=time.monotonic() - t0)
-    return g.as_dict() if g.ok else None
+    return g.as_dict()
 
 
 def _analyze_one(store: Store, art: dict, key: str,
                  scanner: Optional[YaraScanner] = None,
                  cfg: Optional[Config] = None, deep: bool = False,
-                 provider=None) -> tuple[dict, bool]:
+                 provider=None, ghidra_gate=None) -> tuple[dict, bool]:
     """Return (result, cache_hit) for one artifact's content."""
     cached = store.get_analysis(art["sha256"], "static", key)
     if cached and cached["status"] == "ok":
@@ -80,10 +90,20 @@ def _analyze_one(store: Store, art: dict, key: str,
         ghidra_result = None
         if deep and cfg is not None and cfg.ghidra.available \
                 and insp.ok and art["relevance"] in DEEP_RELEVANCE:
-            ghidra_result = _ghidra_evidence(store, path, art["sha256"], cfg)
-            if ghidra_result and ghidra_result.get("paths"):
+            if ghidra_gate is None:
+                ghidra_result = _ghidra_evidence(store, path, art["sha256"], cfg)
+            else:
+                # Honor Ghidra's memory budget while independent network
+                # verdict calls run concurrently.
+                with ghidra_gate:
+                    ghidra_result = _ghidra_evidence(store, path, art["sha256"], cfg)
+            if ghidra_result and ghidra_result.get("ok") and ghidra_result.get("paths"):
                 apply_path_evidence(a, ghidra_result["paths"])
         assessment = a.as_dict()
+        # A filename is useful context for triage (for example, distinguishing
+        # a Windows inbox driver from an opaque sample name), but it is not
+        # evidence and the verdict validator never accepts it as a citation.
+        assessment["driver_name"] = art["name"]
         verdict = decide(assessment, cfg, provider=provider).as_dict()
         result = {"inspection": insp.as_dict(), "assessment": assessment,
                   "yara": yr.as_dict() if yr else None, "ghidra": ghidra_result,
@@ -95,6 +115,22 @@ def _analyze_one(store: Store, art: dict, key: str,
         store.put_analysis(art["sha256"], "static", key, "error", None,
                            error=f"{type(e).__name__}: {e}", duration=time.monotonic() - t0)
         raise
+
+
+def _analyze_targets(store: Store, targets: list[dict], key: str,
+                     scanner: YaraScanner, cfg: Config, deep: bool,
+                     provider, ghidra_gate) -> list:
+    """Analyze targets concurrently, limiting Ghidra separately by memory."""
+    workers = max(1, cfg.llm.max_concurrency) if provider else 1
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="guardian-driver") as pool:
+        futures = {pool.submit(_analyze_one, store, art, key, scanner, cfg,
+                               deep, provider, ghidra_gate): art for art in targets}
+        for future in as_completed(futures):
+            art = futures[future]
+            try:
+                yield art, future.result(), None
+            except Exception as exc:
+                yield art, None, exc
 
 
 def run_scan(input_path: str | Path, mode: str = "fast", store: Optional[Store] = None,
@@ -123,32 +159,37 @@ def run_scan(input_path: str | Path, mode: str = "fast", store: Optional[Store] 
     store.update_job(jid, status="running", stage="discovery")
     t0 = time.monotonic()
     try:
+        if mode == "deep" and not cfg.ghidra.available:
+            raise RuntimeError("deep mode requires Ghidra, but analyzeHeadless is unavailable")
+        provider = build_provider(cfg)
+        if cfg.llm.enabled and provider is None:
+            if cfg.llm.provider == "ollama":
+                raise RuntimeError(
+                    f"AI mode requested, but Ollama model {cfg.llm.model!r} is unavailable "
+                    f"at {cfg.llm.base_url}")
+            raise RuntimeError("AI mode requested, but no Gemini API key is configured")
+
         say(f"discovering {src}")
         stats = DiscoveryEngine(store, jid, cfg).run(src)
         say(f"discovered {stats.discovered} artifacts ({stats.unique} unique, "
             f"{stats.drivers} drivers)")
 
         deep = mode == "deep"
-        if deep and not cfg.ghidra.available:
-            deep = False
-            store.event(jid, "ghidra", "deep mode requested but Ghidra is not available; "
-                        "running static analysis only", "warning")
         store.update_job(jid, stage="deep_analysis" if deep else "static_analysis",
                          stats={"discovery": stats.as_dict()})
         scanner = YaraScanner(cfg.yara_rules_dir)
         if not scanner.available:
             store.event(jid, "yara", f"YARA disabled: {scanner.reason}", "warning")
-        provider = build_provider(cfg)
-        if cfg.llm.enabled and provider is None:
-            store.event(jid, "verdict", "LLM verdict enabled but provider is not configured; "
-                        "using deterministic verdict", "warning")
         key = static_cache_key(cfg, scanner, deep=deep)
         targets = [a for a in store.artifacts_for_job(jid)
                    if a["relevance"] in ANALYZE_RELEVANCE and a["sha256"]
                    and not a["duplicate_of"]]
-        hits = errors = 0
+        hits = errors = ai_decisions = ai_fallbacks = ghidra_failures = 0
         total = len(targets)
-        for n, art in enumerate(targets, 1):
+        ghidra_gate = threading.BoundedSemaphore(max(1, cfg.ghidra.workers))
+        outcomes = _analyze_targets(store, targets, key, scanner, cfg, deep,
+                                    provider, ghidra_gate)
+        for n, (art, outcome, error) in enumerate(outcomes, 1):
             # Structured progress on the job row (what the UI polls) plus a
             # readable line in the event log. Deep analysis takes ~30 s per
             # driver, so per-target progress is what keeps a long scan legible.
@@ -157,15 +198,38 @@ def run_scan(input_path: str | Path, mode: str = "fast", store: Optional[Store] 
                 "relevance": art["relevance"], "deep": deep}})
             say(f"analyzing {art['name']} ({n}/{total})")
             try:
-                _, hit = _analyze_one(store, art, key, scanner, cfg, deep, provider)
+                if error is not None:
+                    raise error
+                result, hit = outcome
                 hits += hit
+                verdict = result.get("verdict") or {}
+                if cfg.llm.enabled:
+                    if verdict.get("source") == "llm":
+                        ai_decisions += 1
+                    else:
+                        ai_fallbacks += 1
+                        store.event(jid, "verdict",
+                                    f"{art['name']}: AI verdict not used: "
+                                    f"{verdict.get('fallback_reason') or 'no validated AI response'}",
+                                    "warning")
+                ghidra_result = result.get("ghidra")
+                if deep and art["relevance"] in DEEP_RELEVANCE \
+                        and (not ghidra_result or not ghidra_result.get("ok")):
+                    ghidra_failures += 1
+                    reason = (ghidra_result or {}).get("reason") or "no Ghidra result"
+                    store.event(jid, "ghidra", f"{art['name']}: {reason}", "warning")
                 store.update_artifact(art["id"], status="analyzed")
             except Exception as e:
                 errors += 1
                 store.update_artifact(art["id"], status="analysis_failed", error=str(e)[:2000])
                 store.event(jid, "static", f"{art['name']}: analysis failed: {e}", "error")
         analysis = {"analyzed": len(targets), "cache_hits": hits, "errors": errors,
-                    "cache_key": key, "deep": deep}
+                    "cache_key": key, "deep": deep,
+                    "ai_requested": bool(cfg.llm.enabled),
+                    "ai_provider": provider.name if provider else None,
+                    "ai_model": provider.model if provider else None,
+                    "ai_decisions": ai_decisions, "ai_fallbacks": ai_fallbacks,
+                    "ghidra_failures": ghidra_failures}
         say(f"analyzed {len(targets)} unique binaries ({hits} from cache, {errors} errors)")
         store.update_job(jid, status="completed", stage="done",
                          stats={"discovery": stats.as_dict(), "analysis": analysis,

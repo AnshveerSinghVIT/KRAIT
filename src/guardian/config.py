@@ -152,27 +152,33 @@ class LLMConfig:
     enabled: bool = False
     provider: str = "gemini"            # gemini | ollama
     # Local provider (Ollama).
-    base_url: str = "http://127.0.0.1:11434"
-    model: str = "qwen2.5-coder:7b"
+    base_url: str = field(default_factory=lambda: os.environ.get(
+        "GUARDIAN_OLLAMA_URL", "http://127.0.0.1:11434"))
+    model: str = field(default_factory=lambda: os.environ.get(
+        "GUARDIAN_OLLAMA_MODEL", "qwen3:4b"))
     # Hosted provider (Gemini). The key is read from this env var, never stored.
     # gemini-2.5-* is retired for new API keys; override with GUARDIAN_GEMINI_MODEL.
     gemini_model: str = field(
         default_factory=lambda: os.environ.get("GUARDIAN_GEMINI_MODEL", "gemini-3.8-flash"))
     gemini_api_key_env: str = "GEMINI_API_KEY"
     timeout_s: int = 120
-    max_concurrency: int = 1
+    # Remote verdict calls are latency-bound; keep batches responsive while
+    # staying gentle on provider request limits.
+    max_concurrency: int = 3
 
     @classmethod
     def from_env(cls) -> "LLMConfig":
         """GUARDIAN_LLM=off|gemini|ollama selects the verdict LLM (default off)."""
         choice = os.environ.get("GUARDIAN_LLM", "off").strip().lower()
-        if choice in ("gemini", "ollama"):
-            return cls(enabled=True, provider=choice)
-        return cls()
+        provider = choice if choice in ("gemini", "ollama") else "gemini"
+        return cls(enabled=choice in ("gemini", "ollama"), provider=provider)
 
     @property
     def api_key(self) -> Optional[str]:
-        return os.environ.get(self.gemini_api_key_env)
+        value = os.environ.get(self.gemini_api_key_env, "").strip()
+        if value.lower() in {"", "your-key-here", "replace-me", "changeme"}:
+            return None
+        return value
 
     @property
     def configured(self) -> bool:

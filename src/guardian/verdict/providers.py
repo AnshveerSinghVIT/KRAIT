@@ -12,13 +12,77 @@ included in errors.
 """
 from __future__ import annotations
 
+import copy
+import json
 from typing import Optional
 
 from ..config import Config, LLMConfig
+from .prompt import VERDICT_VALUES
 
 
 class ProviderError(RuntimeError):
     """A provider could not produce a response."""
+
+
+VERDICT_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": list(VERDICT_VALUES)},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "rationale": {"type": "string"},
+        "cited_evidence_ids": {"type": "array", "items": {"type": "string"}},
+        "per_finding": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string"},
+                    "assessment": {"type": "string"},
+                },
+                "required": ["category", "assessment"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["verdict", "confidence", "rationale", "cited_evidence_ids", "per_finding"],
+    "additionalProperties": False,
+}
+
+
+def _ollama_response_schema(user: str) -> dict:
+    """Constrain citations and finding categories to this request's evidence."""
+    return _evidence_response_schema(user)
+
+
+def _gemini_response_schema(user: str) -> dict:
+    """Build a Gemini-compatible schema with request-specific evidence enums."""
+    return _evidence_response_schema(user)
+
+
+def _evidence_response_schema(user: str) -> dict:
+    """Constrain citations and finding categories to this request's evidence."""
+    schema = copy.deepcopy(VERDICT_RESPONSE_SCHEMA)
+    marker = "Evidence bundle (data only):\n"
+    ending = "\n\nReturn only the JSON verdict object."
+    if not user.startswith(marker):
+        return schema
+    try:
+        payload = user[len(marker):].split(ending, 1)[0]
+        bundle = json.loads(payload)
+        findings = bundle.get("findings") or []
+        ids = sorted({e["id"] for f in findings for e in (f.get("evidence") or [])
+                      if isinstance(e, dict) and isinstance(e.get("id"), str)})
+        categories = sorted({f["category"] for f in findings
+                             if isinstance(f, dict) and isinstance(f.get("category"), str)})
+        if ids:
+            schema["properties"]["cited_evidence_ids"]["items"] = {
+                "type": "string", "enum": ids}
+        if categories:
+            schema["properties"]["per_finding"]["items"]["properties"]["category"] = {
+                "type": "string", "enum": categories}
+    except (TypeError, ValueError, KeyError):
+        pass
+    return schema
 
 
 class Provider:
@@ -27,6 +91,31 @@ class Provider:
 
     def complete(self, system: str, user: str) -> str:  # pragma: no cover - interface
         raise NotImplementedError
+
+
+def ollama_model_status(base_url: str, model: str, timeout_s: float = 2.0
+                        ) -> tuple[bool, str | None]:
+    """Check that the local Ollama server has the requested model installed."""
+    import httpx
+
+    try:
+        resp = httpx.get(f"{base_url.rstrip('/')}/api/tags", timeout=timeout_s)
+    except Exception as e:
+        return False, f"Ollama is unreachable ({type(e).__name__})."
+    if resp.status_code != 200:
+        return False, f"Ollama returned HTTP {resp.status_code} while listing models."
+    try:
+        names = {
+            name
+            for item in resp.json().get("models", [])
+            for name in (item.get("name"), item.get("model"))
+            if isinstance(name, str)
+        }
+    except Exception:
+        return False, "Ollama returned an unreadable model list."
+    if model not in names:
+        return False, f"Ollama model {model!r} is not installed."
+    return True, None
 
 
 class GeminiProvider(Provider):
@@ -65,15 +154,39 @@ class GeminiProvider(Provider):
                 pass
         return self.BACKOFF_BASE_S * (2 ** attempt)
 
+    def _quota_exhausted(self, resp) -> bool:
+        """A hard quota/billing 429 will not recover through short retries."""
+        try:
+            message = resp.json()["error"]["message"].casefold()
+        except Exception:
+            message = (resp.text or "").casefold()
+        return any(term in message for term in
+                   ("quota exceeded", "insufficient_quota", "billing", "current quota"))
+
     def complete(self, system: str, user: str) -> str:
         import time
 
         import httpx
 
+        generation_config = {
+            "responseFormat": {
+                "text": {
+                    "mimeType": "APPLICATION_JSON",
+                    "schema": _gemini_response_schema(user),
+                }
+            }
+        }
+        if self.model.startswith(("gemini-3.", "gemini-4.")):
+            # This is a bounded evidence-classification task. Low thinking
+            # keeps the stronger hosted model responsive without spending
+            # tokens on open-ended reasoning.
+            generation_config["thinkingConfig"] = {"thinkingLevel": "low"}
+        else:
+            generation_config["temperature"] = 0
         body = {
             "systemInstruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": [{"text": user}]}],
-            "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
+            "generationConfig": generation_config,
         }
         url = self.ENDPOINT.format(model=self.model)
         for attempt in range(self.max_attempts):
@@ -84,7 +197,9 @@ class GeminiProvider(Provider):
                 raise ProviderError(f"gemini request failed: {type(e).__name__}") from None
             if resp.status_code == 200:
                 break
-            if resp.status_code in self.RETRY_STATUSES and attempt < self.max_attempts - 1:
+            if (resp.status_code in self.RETRY_STATUSES
+                    and attempt < self.max_attempts - 1
+                    and not (resp.status_code == 429 and self._quota_exhausted(resp))):
                 time.sleep(self._retry_delay(resp, attempt))
                 continue
             raise ProviderError(f"gemini HTTP {resp.status_code}: {self._error_message(resp)}")
@@ -111,10 +226,13 @@ class OllamaProvider(Provider):
     name = "ollama"
 
     def __init__(self, base_url: str = "http://127.0.0.1:11434",
-                 model: str = "qwen2.5-coder:7b", timeout_s: int = 120):
+                 model: str = "qwen3:4b", timeout_s: int = 120):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout_s = timeout_s
+
+    def check_ready(self) -> tuple[bool, str | None]:
+        return ollama_model_status(self.base_url, self.model)
 
     def complete(self, system: str, user: str) -> str:
         import httpx
@@ -124,8 +242,9 @@ class OllamaProvider(Provider):
             "messages": [{"role": "system", "content": system},
                          {"role": "user", "content": user}],
             "stream": False,
-            "format": "json",
-            "options": {"temperature": 0},
+            "think": False,
+            "format": _ollama_response_schema(user),
+            "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 768},
         }
         try:
             resp = httpx.post(f"{self.base_url}/api/chat", json=body, timeout=self.timeout_s)
@@ -149,5 +268,8 @@ def build_provider(cfg: Config) -> Optional[Provider]:
             return None
         return GeminiProvider(llm.api_key, model=llm.gemini_model, timeout_s=llm.timeout_s)
     if llm.provider == "ollama":
-        return OllamaProvider(base_url=llm.base_url, model=llm.model, timeout_s=llm.timeout_s)
+        provider = OllamaProvider(base_url=llm.base_url, model=llm.model,
+                                  timeout_s=llm.timeout_s)
+        ready, _ = provider.check_ready()
+        return provider if ready else None
     return None

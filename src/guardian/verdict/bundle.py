@@ -22,7 +22,19 @@ def build_bundle(assessment: dict) -> dict:
             "severity": f.get("severity"),
             "score": f.get("score"),
             "rationale": f.get("rationale"),
-            "protections_on_path": _path_checks(f),
+            # Keep checks attached to their own paths. A check on one handler
+            # must not make a separate unchecked path look protected.
+            "reachable_paths": [
+                {
+                    "api": p.get("api"),
+                    "function": p.get("function"),
+                    "call_site": p.get("call_site"),
+                    "from_dispatch": bool(p.get("from_dispatch")),
+                    "checks": [c for c in (p.get("checks") or []) if isinstance(c, str)],
+                    "depth": p.get("depth"),
+                }
+                for p in (f.get("reachable_paths") or [])
+            ],
             "evidence": [
                 {"id": e.get("id"), "kind": e.get("kind"), "detail": e.get("detail"),
                  "location": e.get("location")}
@@ -30,6 +42,7 @@ def build_bundle(assessment: dict) -> dict:
             ],
         })
     return {
+        "driver_name": assessment.get("driver_name"),
         "sha256": assessment.get("sha256"),
         "is_driver": assessment.get("is_driver"),
         "exposes_interface": assessment.get("exposes_interface"),
@@ -39,15 +52,6 @@ def build_bundle(assessment: dict) -> dict:
         "deterministic_risk_band": assessment.get("risk_band"),
         "findings": findings,
     }
-
-
-def _path_checks(finding: dict) -> list:
-    checks: list[str] = []
-    for p in finding.get("reachable_paths", []) or []:
-        for c in p.get("checks", []) or []:
-            if c not in checks:
-                checks.append(c)
-    return checks
 
 
 def evidence_ids(assessment: dict) -> set:

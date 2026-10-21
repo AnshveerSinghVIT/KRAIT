@@ -179,7 +179,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "config":
             print(json.dumps(cfg.summary(), indent=2, sort_keys=True))
             return 0
-    except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+    except (FileNotFoundError, KeyError, OSError, RuntimeError, ValueError) as exc:
         print(f"guardian: error: {exc}", file=sys.stderr)
         return 1
     parser.error(f"unknown command: {args.command}")

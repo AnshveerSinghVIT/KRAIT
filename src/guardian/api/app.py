@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 from ..config import Config, get_config
 from ..reporting import build_report, job_outcome, render_markdown
 from ..storage import Store
-from .service import JobRunner
+from .service import JobRunner, ScanNotReady
 
 FRONTEND_DIST = Path(__file__).resolve().parents[3] / "frontend" / "dist"
 
@@ -29,7 +29,7 @@ FRONTEND_DIST = Path(__file__).resolve().parents[3] / "frontend" / "dist"
 class ScanRequest(BaseModel):
     path: str = Field(..., description="file or directory path on the server to scan")
     mode: str = Field("fast", pattern="^(fast|deep)$")
-    ai: bool = Field(False, description="request an AI verdict (needs a configured key)")
+    ai: bool = Field(False, description="request a cited AI verdict over Ghidra evidence")
 
 
 class ScanResponse(BaseModel):
@@ -47,8 +47,8 @@ def create_app(cfg: Optional[Config] = None, *, serve_frontend: bool = True) -> 
 
     app = FastAPI(title="Driver Guardian", version="0.1.0", lifespan=lifespan,
                   description="Defensive Windows-driver triage: recursive discovery, "
-                              "capability + YARA detection, optional Ghidra path analysis, "
-                              "and an evidence-cited verdict.")
+                              "capability + YARA detection, Ghidra path analysis, "
+                              "and optional evidence-cited AI verdicts.")
     app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
                        allow_headers=["*"])
     app.state.runner = runner
@@ -69,10 +69,13 @@ def create_app(cfg: Optional[Config] = None, *, serve_frontend: bool = True) -> 
 
     @app.get("/api/config")
     def config() -> dict:
-        # ai_available: a key exists, so a scan may request an AI verdict even
-        # when the server itself was not started with --llm.
-        return {**cfg.summary(), "ai_available": runner.ai_available,
-                "ai_model": cfg.llm.gemini_model if runner.ai_available else None}
+        return {
+            **cfg.summary(),
+            "ai_available": runner.ai_available,
+            "ai_provider": runner.ai_provider,
+            "ai_model": runner.ai_model,
+            "ai_unavailable_reason": runner.ai_unavailable_reason,
+        }
 
     @app.get("/api/dashboard")
     def dashboard(s: Store = Depends(store)) -> dict:
@@ -136,17 +139,28 @@ def create_app(cfg: Optional[Config] = None, *, serve_frontend: bool = True) -> 
         src = Path(req.path)
         if not src.exists():
             raise HTTPException(status_code=400, detail=f"path does not exist: {src}")
-        return ScanResponse(job_id=runner.submit_path(src, mode=req.mode, ai=req.ai))
+        try:
+            return ScanResponse(job_id=runner.submit_path(src, mode=req.mode, ai=req.ai))
+        except ScanNotReady as e:
+            raise HTTPException(status_code=503, detail=str(e)) from None
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from None
 
     @app.post("/api/scan/upload", response_model=ScanResponse)
     async def scan_upload(file: UploadFile, mode: str = "fast", ai: bool = False) -> ScanResponse:
         if mode not in ("fast", "deep"):
             raise HTTPException(status_code=400, detail="mode must be 'fast' or 'deep'")
-        data = await file.read()
-        if not data:
-            raise HTTPException(status_code=400, detail="uploaded file is empty")
-        return ScanResponse(job_id=runner.submit_upload(file.filename or "upload.bin", data,
-                                                        mode, ai=ai))
+        try:
+            runner.validate_options(mode, ai)
+            data = await file.read()
+            if not data:
+                raise HTTPException(status_code=400, detail="uploaded file is empty")
+            return ScanResponse(job_id=runner.submit_upload(file.filename or "upload.bin", data,
+                                                            mode, ai=ai))
+        except ScanNotReady as e:
+            raise HTTPException(status_code=503, detail=str(e)) from None
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from None
 
     @app.get("/api/jobs/{job_id}")
     def job(job_id: str, s: Store = Depends(store)) -> dict:

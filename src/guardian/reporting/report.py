@@ -15,7 +15,7 @@ from typing import Any
 from ..pipeline import ANALYZE_RELEVANCE, static_cache_key
 from ..storage import Store
 
-REPORT_VERSION = "1"
+REPORT_VERSION = "2"
 BAND_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 COMMON_LIMITATIONS = [
@@ -39,7 +39,10 @@ LIMITATIONS = STATIC_LIMITATIONS + COMMON_LIMITATIONS
 
 def limitations_for(job: dict) -> list:
     deep = bool(((job.get("stats") or {}).get("analysis") or {}).get("deep"))
-    return (DEEP_LIMITATIONS if deep else STATIC_LIMITATIONS) + COMMON_LIMITATIONS
+    limits = list(DEEP_LIMITATIONS if deep else STATIC_LIMITATIONS)
+    if (job.get("options") or {}).get("ai"):
+        limits.append("AI verdicts assess structured findings and recovered paths; the model does not inspect or execute driver bytes.")
+    return limits + COMMON_LIMITATIONS
 
 
 def _timestamp(value: float | None) -> str | None:
@@ -111,6 +114,7 @@ def _candidate_record(artifact: dict, analysis: dict, origins: list[list[dict]])
         "analysis_status": analysis["status"],
         "verdict": verdict,
         "assessment": assessment,
+        "ghidra": result.get("ghidra"),
         "origins": origins,
     }
 
@@ -353,6 +357,15 @@ def render_markdown(report: dict) -> str:
         "## Driver assessments",
         "",
     ]
+    analysis = (job.get("stats") or {}).get("analysis") or {}
+    if analysis.get("ai_requested"):
+        marker = lines.index("## Driver assessments")
+        lines[marker:marker] = [
+            f"- AI verdicts: {analysis.get('ai_decisions', 0)} used; "
+            f"{analysis.get('ai_fallbacks', 0)} fell back to deterministic rules",
+            f"- Ghidra failures: {analysis.get('ghidra_failures', 0)}",
+            "",
+        ]
     candidates = report["driver_assessments"]
     if not candidates:
         lines.append("No kernel-driver candidates were analyzed.")
