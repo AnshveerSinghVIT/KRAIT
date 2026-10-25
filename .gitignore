@@ -48,3 +48,9 @@ benchmarks/labels.local.csv
 *.sys
 *.bin
 *.cat
+benchmarks/corpus_val/
+benchmarks/corpus_test/
+benchmarks/labels.val.csv
+benchmarks/labels.test.csv
+benchmarks/corpus_holdout/
+benchmarks/labels.holdout.csv

@@ -8,6 +8,31 @@ Last updated: 2026-10-20.
 
 ---
 
+## 0. Update 2026-10-25: native analysis and profile verdict
+
+Branch `feat/native-analysis-accuracy`. Fast mode now includes a Ghidra-free
+instruction-level pass (`capabilities/native.py`, capstone + `.pdata`): MSR /
+port-I/O / CR-write sinks, recovered `MajorFunction` handlers and
+`AddDevice`, and call-graph paths from handlers to catalogued sinks. The
+deterministic verdict (v10) is a BYOVD *profile*: an unguarded primitive reachable
+from the device-control handler of a small (<=450 functions), non-PnP driver.
+Only a real authorisation check (`privilege_check`) clears a path; probing does not.
+
+Fast-mode, deterministic, no LLM, strict counting:
+
+| Corpus | n | Precision | Recall | Accuracy |
+| --- | ---: | ---: | ---: | ---: |
+| tuning (original 70) | 70 | 1.00 | 0.77 | 0.90 |
+| validation (seed 7; overlaps tuning positives) | 80 | 1.00 | 0.83 | 0.91 |
+| **held-out** (seed 99, SHA-256-disjoint from both) | 53 | 1.00 | 0.82 | 0.89 |
+
+Caveats: rules were tuned on the first two sets; the held-out set was scored
+once. It holds only 20 benign drivers, so precision 1.00 rests on few
+negatives. Remaining misses are mostly loaders, WDF callback-only drivers,
+packed drivers and large PnP drivers. The Gemini key supplied returned HTTP 402
+(billing depleted), so the LLM layer was not re-measured; the Ghidra stage was
+not re-benchmarked (its run was aborted at 14/70) and still adds paths in deep mode.
+
 ## 1. Current status
 
 All planned components are built and working end to end:
