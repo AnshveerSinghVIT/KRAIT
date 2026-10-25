@@ -186,6 +186,9 @@ def decide(assessment: dict, cfg: Optional[Config] = None,
     import os
     scope = os.environ.get("GUARDIAN_LLM_SCOPE", "inconclusive").strip().lower()
     if scope != "all" and base.verdict != "inconclusive":
+        if cfg.llm.enabled:
+            base.fallback_reason = ("AI not consulted: the rules already reached a "
+                                    f"{base.verdict} verdict (AI arbitrates only inconclusive cases)")
         return base
     if provider is None:
         provider = build_provider(cfg)
