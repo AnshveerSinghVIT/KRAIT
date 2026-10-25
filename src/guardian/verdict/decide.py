@@ -17,7 +17,7 @@ from .prompt import build_messages
 from .providers import Provider, ProviderError, build_provider
 from .validator import validate
 
-VERDICT_VERSION = "10"
+VERDICT_VERSION = "11"
 
 # Capabilities whose exposure to user mode is almost definitionally the bug:
 # direct physical memory / hardware register / port / firmware access has no
@@ -178,6 +178,15 @@ def decide(assessment: dict, cfg: Optional[Config] = None,
     cfg = cfg or get_config()
     base = deterministic_verdict(assessment)
 
+    # Default scope: the model arbitrates only where the rules abstain. Measured
+    # on held-out drivers, letting it overrule committed rule verdicts lowered
+    # strict accuracy (it clears real positives and flags routine Microsoft
+    # drivers), while arbitrating the inconclusive ones adds recall. Set
+    # GUARDIAN_LLM_SCOPE=all to let it decide everything.
+    import os
+    scope = os.environ.get("GUARDIAN_LLM_SCOPE", "inconclusive").strip().lower()
+    if scope != "all" and base.verdict != "inconclusive":
+        return base
     if provider is None:
         provider = build_provider(cfg)
     if provider is None:

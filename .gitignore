@@ -54,3 +54,5 @@ benchmarks/labels.val.csv
 benchmarks/labels.test.csv
 benchmarks/corpus_holdout/
 benchmarks/labels.holdout.csv
+work_llm/
+work_llm2/

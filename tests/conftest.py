@@ -73,3 +73,9 @@ def store(cfg: Config) -> Store:
 @pytest.fixture
 def pe_bytes():
     return make_pe
+
+
+@pytest.fixture(autouse=True)
+def _no_gemini_pacing(monkeypatch):
+    """The Gemini pacer sleeps to respect a per-minute quota; tests must not."""
+    monkeypatch.setenv("GUARDIAN_GEMINI_RPM", "0")

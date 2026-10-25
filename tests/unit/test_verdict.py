@@ -156,7 +156,8 @@ def test_decide_without_provider_is_deterministic():
     assert v.source == "deterministic"
 
 
-def test_decide_uses_valid_llm_verdict_and_keeps_deterministic():
+def test_decide_uses_valid_llm_verdict_and_keeps_deterministic(monkeypatch):
+    monkeypatch.setenv("GUARDIAN_LLM_SCOPE", "all")
     reply = json.dumps({
         "verdict": "vulnerable", "confidence": 0.88, "rationale": "reachable & unchecked",
         "cited_evidence_ids": ["imp-abc123"],
@@ -235,3 +236,12 @@ def test_gemini_model_env_override(monkeypatch):
 
 def test_build_provider_off_when_disabled():
     assert build_provider(Config(llm=LLMConfig(enabled=False))) is None
+
+
+def test_llm_only_arbitrates_inconclusive_by_default(monkeypatch):
+    monkeypatch.delenv("GUARDIAN_LLM_SCOPE", raising=False)
+    a = _with_path()  # deterministic: vulnerable
+    reply = json.dumps({"verdict": "not_vulnerable", "confidence": 0.9, "rationale": "x",
+                        "cited_evidence_ids": [], "per_finding": []})
+    v = decide(a, Config(), provider=FakeProvider(reply))
+    assert v.source == "deterministic" and v.verdict == "vulnerable"

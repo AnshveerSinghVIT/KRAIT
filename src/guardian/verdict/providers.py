@@ -130,7 +130,7 @@ class GeminiProvider(Provider):
     # 500/503 server-side blips. A 402 (no credit) or 404 (bad model) is
     # permanent, so it fails immediately rather than sleeping pointlessly.
     RETRY_STATUSES = frozenset({429, 500, 503})
-    MAX_ATTEMPTS = 4
+    MAX_ATTEMPTS = 6
     BACKOFF_BASE_S = 2.0
 
     def __init__(self, api_key: str, model: str = "gemini-3.8-flash", timeout_s: int = 120,
@@ -144,6 +144,8 @@ class GeminiProvider(Provider):
 
     def _retry_delay(self, resp, attempt: int) -> float:
         """Honour Retry-After when the server sends one, else exponential backoff."""
+        if resp is not None and resp.status_code == 429 and self._per_minute_limit(resp):
+            return 20.0 + 10.0 * attempt
         header = resp.headers.get("Retry-After") if resp is not None else None
         if header:
             try:
@@ -154,8 +156,38 @@ class GeminiProvider(Provider):
                 pass
         return self.BACKOFF_BASE_S * (2 ** attempt)
 
+    # Shared across instances and threads: every call to the same key draws on
+    # one per-minute allowance, so pace them instead of bursting into a 429.
+    _pace_lock = None
+    _next_slot = 0.0
+
+    def _pace(self) -> None:
+        import os
+        import threading
+        import time
+        cls = GeminiProvider
+        if cls._pace_lock is None:
+            cls._pace_lock = threading.Lock()
+        try:
+            rpm = float(os.environ.get("GUARDIAN_GEMINI_RPM", "10"))
+        except ValueError:
+            rpm = 10.0
+        if rpm <= 0:
+            return
+        with cls._pace_lock:
+            now = time.monotonic()
+            wait = max(0.0, cls._next_slot - now)
+            cls._next_slot = max(now, cls._next_slot) + 60.0 / rpm
+        if wait:
+            time.sleep(wait)
+
+    def _per_minute_limit(self, resp) -> bool:
+        return "per minute" in (resp.text or "").casefold()
+
     def _quota_exhausted(self, resp) -> bool:
         """A hard quota/billing 429 will not recover through short retries."""
+        if self._per_minute_limit(resp):
+            return False  # resets within the minute; worth waiting for
         try:
             message = resp.json()["error"]["message"].casefold()
         except Exception:
@@ -190,6 +222,7 @@ class GeminiProvider(Provider):
         }
         url = self.ENDPOINT.format(model=self.model)
         for attempt in range(self.max_attempts):
+            self._pace()
             try:
                 resp = httpx.post(url, params={"key": self._api_key}, json=body,
                                   timeout=self.timeout_s)
