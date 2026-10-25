@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Optional
 
-INSPECT_VERSION = "1"
+INSPECT_VERSION = "5"
 
 # Device-name and symbolic-link strings tell us a driver exposes an interface
 # that user mode can open, which is the precondition for an IOCTL attack path.
@@ -21,6 +21,10 @@ DEVICE_RE = re.compile(rb"\\(?:Device|DosDevices|\?\?)\\[A-Za-z0-9_.\-]{2,60}")
 DEVICE_WIDE_RE = re.compile(
     rb"\\\x00(?:D\x00e\x00v\x00i\x00c\x00e\x00|D\x00o\x00s\x00D\x00e\x00v\x00i\x00c\x00e\x00s\x00|\?\x00\?\x00)"
     rb"\\\x00(?:[A-Za-z0-9_.\-]\x00){2,60}")
+# Security descriptors hard-coded for the device (IoCreateDeviceSecure / WDF SDDL).
+SDDL_ASCII_RE = re.compile(rb"D:(?:P|AI|PAI)?(?:\([A-Z]+;[A-Z]*;[A-Z0-9]*;[A-Z0-9-]*;[A-Z0-9-]*;[A-Z0-9-]+\))+")
+SDDL_WIDE_RE = re.compile(
+    rb"D\x00:\x00(?:(?:P|A\x00I|P\x00A\x00I)\x00)?(?:\(\x00(?:[A-Z0-9;-]\x00){8,40}\)\x00)+")
 ASCII_RE = re.compile(rb"[\x20-\x7e]{6,200}")
 WIDE_RE = re.compile(rb"(?:[\x20-\x7e]\x00){6,200}")
 
@@ -61,6 +65,10 @@ class PEInspection:
     pdb_path: Optional[str] = None
     entropy_by_section: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
+    # Instruction-level analysis (see native.py): CPU-instruction sinks, recovered
+    # IRP handlers and call-graph paths from them to catalogued sinks.
+    native: Optional[dict] = None
+    sddl_strings: list = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -79,6 +87,13 @@ def _entropy(data: bytes) -> float:
         counts[b] += 1
     n = len(data)
     return round(-sum((c / n) * math.log2(c / n) for c in counts if c), 3)
+
+
+def _find_sddl(path: Path) -> list[str]:
+    data = path.read_bytes()[:MAX_STRING_BYTES]
+    found = {m.group(0).decode("latin-1") for m in SDDL_ASCII_RE.finditer(data)}
+    found |= {m.group(0).decode("utf-16-le", "replace") for m in SDDL_WIDE_RE.finditer(data)}
+    return sorted(found)[:8]
 
 
 def _extract_strings(path: Path, limit: int = MAX_STRINGS) -> tuple[list[str], list[str]]:
@@ -176,8 +191,19 @@ def inspect(path: Path, sha256: str) -> PEInspection:
         pe.close()
 
     try:
+        from .catalog import load_catalog
+        from .native import analyze_native
+        cat = load_catalog()
+        apis = {a: c.key for c in cat.categories.values() for a in c.apis}
+        checks = {a: p for p, v in cat.protections.items() for a in v}
+        res.native = analyze_native(path, apis, checks).as_dict()
+    except Exception as e:
+        res.warnings.append(f"native analysis failed: {type(e).__name__}: {e}")
+
+    try:
         res.device_names, strings = _extract_strings(path)
         res.strings_sample = strings[:600]
+        res.sddl_strings = _find_sddl(path)
         for s in strings:
             m = re.search(r"WdfLdr|KmdfLibrary.*?(\d+\.\d+)|WDF_\w+", s)
             if m and m.lastindex:

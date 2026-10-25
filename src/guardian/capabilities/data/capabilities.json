@@ -1,5 +1,5 @@
 {
-  "version": "3",
+  "version": "7",
   "_comment": "Triage signatures for Windows kernel drivers. Presence of an API is an observed capability only. The finding engine requires a reachable dispatch path AND absent access control before raising severity. Categories follow the public vulnerable-driver literature (LOLDrivers, Microsoft driver block list rationale).",
   "categories": {
     "physical_memory": {
@@ -17,7 +17,8 @@
         "MmGetVirtualForPhysical",
         "ZwMapViewOfSection",
         "NtMapViewOfSection",
-        "MmCopyMemory"
+        "MmCopyMemory",
+        "ZwOpenSection"
       ]
     },
     "arbitrary_memory_rw": {
@@ -33,7 +34,10 @@
         "ZwWriteVirtualMemory",
         "NtReadVirtualMemory",
         "NtWriteVirtualMemory",
-        "ZwAllocateVirtualMemory"
+        "ZwAllocateVirtualMemory",
+        "MmIsAddressValid",
+        "KeAttachProcess",
+        "KeDetachProcess"
       ]
     },
     "model_specific_registers": {
@@ -77,7 +81,13 @@
         "ZwTerminateProcess",
         "NtTerminateProcess",
         "PsSuspendProcess",
-        "KeInsertQueueApc"
+        "KeInsertQueueApc",
+        "ZwSuspendProcess",
+        "ZwResumeProcess",
+        "ZwSuspendThread",
+        "ZwTerminateThread",
+        "ZwSetInformationProcess",
+        "ZwSetInformationThread"
       ]
     },
     "process_access": {
@@ -109,7 +119,10 @@
         "ObUnRegisterCallbacks",
         "ObRegisterCallbacks",
         "PsSetLoadImageNotifyRoutine",
-        "FltUnregisterFilter"
+        "PsSetCreateThreadNotifyRoutine",
+        "PsSetLoadImageNotifyRoutineEx",
+        "CmRegisterCallback",
+        "CmRegisterCallbackEx"
       ]
     },
     "module_loading": {
@@ -175,6 +188,36 @@
         "HalGetBusDataByOffset",
         "HalSetBusDataByOffset"
       ]
+    },
+    "control_register_access": {
+      "title": "Control register write",
+      "description": "The driver writes a CPU control register (CR0/CR4), the usual way to switch off write protection or SMEP/SMAP.",
+      "weight": 30,
+      "apis": [],
+      "rationale": "A control-register write reachable from user mode lets a caller disable kernel memory protections, then patch kernel code or data."
+    },
+    "driver_object_access": {
+      "title": "Arbitrary driver/object lookup by name",
+      "description": "The driver resolves kernel objects (drivers, devices) by name, which lets it reach and modify other drivers' dispatch tables or unlink them.",
+      "weight": 28,
+      "apis": [
+        "ObReferenceObjectByName",
+        "IoDriverObjectType"
+      ],
+      "rationale": "Looking up another driver object by name is how a driver hooks, disables or hides other drivers - the standard route for EDR killers and rootkits."
+    },
+    "token_manipulation": {
+      "title": "Token and SYSTEM-process access",
+      "description": "The driver reaches the SYSTEM process or manipulates access tokens.",
+      "weight": 30,
+      "apis": [
+        "PsInitialSystemProcess",
+        "SeAssignPrimaryToken",
+        "ZwSetInformationToken",
+        "SeCreateAccessState",
+        "PsReferenceImpersonationToken"
+      ],
+      "rationale": "Copying the SYSTEM token into the caller's process is the classic local privilege escalation primitive once a driver exposes it."
     }
   },
   "protections": {

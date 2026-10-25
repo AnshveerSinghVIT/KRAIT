@@ -24,7 +24,7 @@ from typing import Optional
 from .catalog import Catalog, load_catalog
 from .pe_inspect import PEInspection
 
-ENGINE_VERSION = "3"
+ENGINE_VERSION = "4"
 
 # An analyst-reviewed identity match needs no capability evidence to matter:
 # the driver itself is the problem (it can be loaded for kernel access), so it
@@ -87,6 +87,9 @@ class Assessment:
     findings: list = field(default_factory=list)
     summary: str = ""
     notes: list = field(default_factory=list)
+    # Driver-level facts the verdict reasons about: how handlers were recovered,
+    # whether the device carries an ACL, whether the driver is PnP-bound.
+    traits: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         d = asdict(self)
@@ -104,6 +107,28 @@ class Assessment:
 
 def _ev_id(kind: str, detail: str) -> str:
     return f"{kind[:3]}-{hashlib.sha1(detail.encode()).hexdigest()[:6]}"
+
+
+_BROAD_ACCOUNTS = {"WD", "BU", "AU", "IU", "NU", "S-1-1-0", "S-1-5-32-545", "S-1-5-11", "S-1-5-4"}
+
+
+def classify_sddl(sddl_strings) -> str:
+    """'restrictive' if every allow-ACE targets privileged accounts, 'permissive'
+    if any grants write/all rights to a broad group, 'none' if no SDDL found."""
+    import re
+    if not sddl_strings:
+        return "none"
+    permissive = False
+    for s in sddl_strings:
+        for ace in re.findall(r"\(([^)]*)\)", s):
+            f = ace.split(";")
+            if len(f) < 6 or f[0] != "A":
+                continue
+            rights, acct = f[2], f[5]
+            read_only = rights in ("GR", "FR", "")
+            if acct in _BROAD_ACCOUNTS and not read_only:
+                permissive = True
+    return "permissive" if permissive else "restrictive"
 
 
 def _band(score: float) -> str:
@@ -156,8 +181,31 @@ def assess(insp: PEInspection, catalog: Optional[Catalog] = None,
                 f"IAT:{imp.iat_va:#x}" if imp.iat_va else imp.dll))
     a.protections = sorted(protections)
 
+    # --- device ACL ---------------------------------------------------------
+    sddl = classify_sddl(insp.sddl_strings)
+    secure_api = "secure_device_creation" in protections
+    native = insp.native or {}
+    slots = {h.get("slot") for h in native.get("handlers", []) if h.get("slot") is not None}
+    a.traits = {
+        "device_acl": bool(secure_api or sddl == "restrictive"),
+        "sddl": sddl,
+        "dispatch_kind": native.get("dispatch_kind", "none"),
+        "native_ok": bool(native.get("ok")),
+        "handler_slots": sorted(slots),
+        "pnp_bound": bool(native.get("pnp_bound")),
+        "functions": int(native.get("functions") or 0),
+        "slot_count": len(native.get("registered_slots") or []),
+    }
+
     # --- capability findings -----------------------------------------------
     by_category: dict[str, list[Evidence]] = {}
+    for s in native.get("asm_sites", []):
+        if s["category"] not in cat.categories:
+            continue
+        by_category.setdefault(s["category"], []).append(Evidence(
+            _ev_id("asm", f"{s['mnemonic']}@{s['va']}"), "asm",
+            f"{s['mnemonic']} instruction in {s['function']} (not visible in the import table)",
+            f"VA:{s['va']}"))
     for imp in insp.imports:
         c = cat.category_for(imp.name)
         if c is None:
@@ -288,6 +336,9 @@ def apply_path_evidence(a: Assessment, paths: list[dict], catalog: Optional[Cata
         f = by_cat.get(p.get("category"))
         if f is None or f.tier == "known_vulnerable" or not p.get("from_dispatch"):
             continue
+        if a.traits.get("device_acl"):
+            # IoCreateDeviceSecure / a restrictive SDDL protects every path to the device.
+            p = dict(p, checks=sorted(set(p.get("checks") or []) | {"device_acl"}))
         f.reachable_paths.append(p)
         ev = Evidence(_ev_id("ghidra", f"{p.get('function')}->{p.get('api')}@{p.get('call_site')}"),
                       "ghidra",

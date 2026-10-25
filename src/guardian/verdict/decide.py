@@ -17,7 +17,7 @@ from .prompt import build_messages
 from .providers import Provider, ProviderError, build_provider
 from .validator import validate
 
-VERDICT_VERSION = "9"
+VERDICT_VERSION = "10"
 
 # Capabilities whose exposure to user mode is almost definitionally the bug:
 # direct physical memory / hardware register / port / firmware access has no
@@ -65,50 +65,103 @@ def _tier_categories(assessment: dict, tier: str) -> set:
     return {f.get("category") for f in assessment.get("findings", []) if f.get("tier") == tier}
 
 
-def deterministic_verdict(assessment: dict) -> Verdict:
-    """Decide from engine evidence alone, conservatively.
+# Capabilities that give a caller the machine, not just a file or a process
+# handle. "Kernel" primitives are software-level abuse routes (kill a protected
+# process, read another process, strip callbacks, load a driver).
+KERNEL_PRIMITIVES = frozenset({
+    "arbitrary_memory_rw", "process_control", "callback_tampering", "module_loading",
+    "driver_object_access", "token_manipulation",
+})
+HARDWARE_PRIMITIVES = HARDWARE_PRIMITIVES | {"control_register_access"}
+# Routine in many drivers on their own; telling in a small single-purpose driver.
+SUPPORTING = frozenset({"process_access", "file_access", "registry_access"})
 
-    Static evidence can escalate to 'vulnerable' only with authoritative
-    (known-vulnerable) evidence, or an unprotected code-path to a direct
-    hardware/memory primitive. Other unprotected paths become 'inconclusive,
-    review' because legitimate drivers reach those capabilities behind checks
-    the catalog cannot recognise by API name.
+# Only an authorisation check makes a path safe. Probing a buffer or checking
+# the previous mode validates input; it does not stop an unprivileged caller.
+AUTHZ_CHECKS = frozenset({"privilege_check"})
+# A small, non-PnP driver is the BYOVD shape: one purpose, one device, loaded on
+# demand. Full subsystems and hardware function drivers are not.
+SMALL_FUNCTIONS = 450
+MAX_LEGACY_SLOTS = 6
+
+
+def _unguarded(assessment: dict) -> dict:
+    """category -> list of user-reachable paths with no authorisation check."""
+    out: dict = {}
+    for f in assessment.get("findings", []):
+        for p in f.get("reachable_paths", []):
+            if not p.get("from_dispatch"):
+                continue
+            if AUTHZ_CHECKS & set(p.get("checks") or []):
+                continue
+            out.setdefault(f.get("category"), []).append(p)
+    return out
+
+
+def deterministic_verdict(assessment: dict) -> Verdict:
+    """Decide from engine evidence alone.
+
+    BYOVD risk is a profile, not a single API: a primitive that hands over the
+    machine, reachable from the device-control handler of a small single-purpose
+    driver, with no authorisation check on the path. Hardware function drivers
+    (PnP-bound) reach ports and MMIO legitimately and large subsystem drivers
+    reach process APIs behind checks the analysis cannot name, so those stay
+    out of the vulnerable bucket.
     """
-    band = assessment.get("risk_band", "info")
     if not assessment.get("is_driver"):
         return Verdict("not_vulnerable", 0.9, "deterministic",
                        "Not a kernel-mode driver, so it is not a BYOVD risk.")
     if _has_tier(assessment, "known_vulnerable"):
         return Verdict("vulnerable", 0.95, "deterministic",
                        "A reviewed detection rule identifies this as a known-vulnerable driver.")
-    unprotected = _tier_categories(assessment, "unprotected")
-    hardware = sorted(unprotected & HARDWARE_PRIMITIVES)
-    if hardware:
-        return Verdict("vulnerable", 0.8, "deterministic",
-                       f"A direct hardware/memory primitive ({', '.join(hardware)}) is reachable "
-                       "from the dispatch path with no access-control check found on that path, "
-                       "which an unprivileged caller should never be able to reach.")
-    if unprotected:
-        return Verdict("inconclusive", 0.6, "deterministic",
-                       f"A dangerous capability ({', '.join(sorted(unprotected))}) is reachable "
-                       "from the dispatch path with no catalogued check on it, but legitimate "
-                       "drivers reach this behind checks the analysis cannot see by name. Review.")
-    if _has_tier(assessment, "reachable"):
+    traits = assessment.get("traits") or {}
+    unguarded = _unguarded(assessment)
+    hw = sorted(set(unguarded) & HARDWARE_PRIMITIVES)
+    kern = sorted(set(unguarded) & KERNEL_PRIMITIVES)
+    sup = sorted(set(unguarded) & SUPPORTING)
+    pnp = bool(traits.get("pnp_bound"))
+    small = 0 < int(traits.get("functions") or 0) <= SMALL_FUNCTIONS
+    legacy = (not pnp) and int(traits.get("slot_count") or 0) <= MAX_LEGACY_SLOTS
+    resolved = traits.get("dispatch_kind") in ("irp", "wdf_or_indirect")
+
+    prim = hw + kern
+    if prim and not pnp and small:
+        return Verdict("vulnerable", 0.85, "deterministic",
+                       f"A dangerous primitive ({', '.join(prim)}) is reachable from the driver's "
+                       "device-control handler with no authorisation check on the path, in a small "
+                       "single-purpose driver that is not bound to hardware through PnP. That is "
+                       "the shape of a bring-your-own-vulnerable-driver.")
+    if hw and not pnp and int(traits.get("functions") or 0) <= 800:
+        return Verdict("vulnerable", 0.7, "deterministic",
+                       f"Direct hardware access ({', '.join(hw)}) is reachable from the dispatch "
+                       "path with no authorisation check, and the driver is not a PnP hardware driver.")
+    cats = {f.get("category") for f in assessment.get("findings", [])}
+    if "callback_tampering" in cats and small and not pnp and assessment.get("exposes_interface") \
+            and not traits.get("device_acl"):
+        return Verdict("vulnerable", 0.6, "deterministic",
+                       "A small single-purpose driver that registers or removes kernel process/object "
+                       "callbacks and exposes an unprotected user-mode device. This is the pattern of "
+                       "drivers abused to blind or kill security software.")
+    if len(sup) >= 2 and legacy and small and not traits.get("device_acl"):
+        return Verdict("vulnerable", 0.65, "deterministic",
+                       f"A small single-purpose driver exposes {', '.join(sup)} to its device-control "
+                       "handler with no authorisation check and no device ACL.")
+    if prim or sup:
         return Verdict("inconclusive", 0.5, "deterministic",
-                       "A dangerous capability is reachable from the dispatch path; protection "
-                       "on the path was detected, so manual confirmation is advised.")
-    if not assessment.get("findings"):
+                       f"Dangerous capabilities ({', '.join(prim + sup)}) are reachable, but the driver "
+                       "looks like a hardware function driver or a large subsystem, where this is "
+                       "routinely legitimate. Review.")
+    if _has_tier(assessment, "reachable"):
+        return Verdict("not_vulnerable", 0.55, "deterministic",
+                       "Dangerous capabilities are reachable only behind an authorisation check or "
+                       "a device ACL.")
+    if resolved or not assessment.get("findings"):
         return Verdict("not_vulnerable", 0.6, "deterministic",
-                       "No catalogued high-risk capability was observed in the imports.")
-    if assessment.get("exposes_interface"):
-        conf = 0.55 if band in ("critical", "high") else 0.45
-        return Verdict("inconclusive", conf, "deterministic",
-                       "A high-risk capability is present and the driver exposes a user-mode "
-                       "interface, but static evidence cannot show whether the path is protected. "
-                       "Run deep (code-path) analysis to decide.")
+                       "No dangerous capability is reachable from the driver's handlers without "
+                       "an authorisation check.")
     return Verdict("inconclusive", 0.4, "deterministic",
-                   "A capability was observed but no user-mode interface was found in the "
-                   "binary, and no code-path evidence establishes reachability.")
+                   "Capabilities were observed but the handlers could not be recovered, so "
+                   "reachability is unknown. Run deep analysis or review manually.")
 
 
 def _has_reviewed_detection(assessment: dict) -> bool:

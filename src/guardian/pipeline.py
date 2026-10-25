@@ -87,6 +87,8 @@ def _analyze_one(store: Store, art: dict, key: str,
                    known_vulnerable=bool(yr and yr.known_vulnerable),
                    yara_matches=yr.match_names() if yr else None,
                    known_vulnerable_rules=yr.authoritative_rules if yr else None)
+        if insp.native and insp.native.get("paths"):
+            apply_path_evidence(a, insp.native["paths"])
         ghidra_result = None
         if deep and cfg is not None and cfg.ghidra.available \
                 and insp.ok and art["relevance"] in DEEP_RELEVANCE:

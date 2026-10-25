@@ -34,7 +34,7 @@ def test_capability_without_interface_is_only_observed():
 
 def test_static_evidence_never_exceeds_exposed():
     """Missing protection imports must not be read as 'unprotected'."""
-    apis = [first_api(c) for c in load_catalog().categories]
+    apis = [first_api(c) for c in load_catalog().categories if load_catalog().categories[c].apis]
     a = assess(insp(apis + ["IoCreateDevice", "IoCreateSymbolicLink"], devices=[r"\Device\Test"]))
     assert a.exposes_interface
     assert {f.tier for f in a.findings} == {"exposed"}
@@ -88,7 +88,7 @@ def test_path_not_from_dispatch_is_ignored():
 
 
 def test_many_moderate_findings_do_not_sum_to_critical():
-    apis = [first_api(c) for c in load_catalog().categories] + ["IoCreateDevice"]
+    apis = [first_api(c) for c in load_catalog().categories if load_catalog().categories[c].apis] + ["IoCreateDevice"]
     a = assess(insp(apis))
     assert len(a.findings) >= 8 and a.risk_band != "critical"
 
@@ -104,3 +104,11 @@ def test_wide_device_names_are_extracted(tmp_path):
                   + b"\\DosDevices\\AsciiName\x00")
     devices, _ = _extract_strings(p)
     assert "\\Device\\GuardTest" in devices and "\\DosDevices\\AsciiName" in devices
+
+
+def test_sddl_classification():
+    from guardian.capabilities.engine import classify_sddl
+    assert classify_sddl([]) == "none"
+    assert classify_sddl(["D:P(A;;GA;;;SY)(A;;GA;;;BA)"]) == "restrictive"
+    assert classify_sddl(["D:P(A;;GA;;;WD)"]) == "permissive"
+    assert classify_sddl(["D:P(A;;GR;;;WD)(A;;GA;;;SY)"]) == "restrictive"

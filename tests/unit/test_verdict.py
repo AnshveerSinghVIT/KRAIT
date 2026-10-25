@@ -62,18 +62,45 @@ def test_deterministic_exposed_only_is_inconclusive():
     assert v.verdict == "inconclusive"  # imports can't prove the path is unprotected
 
 
-def test_deterministic_unprotected_hardware_primitive_is_vulnerable():
-    a = _assessment()  # physical_memory is a direct hardware primitive
-    a["findings"][0]["tier"] = "unprotected"
-    assert deterministic_verdict(a).verdict == "vulnerable"
-
-
-def test_deterministic_unprotected_non_hardware_is_inconclusive_review():
+def _with_path(category="physical_memory", checks=(), **traits):
     a = _assessment()
-    a["findings"][0]["category"] = "process_access"
-    a["findings"][0]["tier"] = "unprotected"
-    v = deterministic_verdict(a)
+    a["findings"][0]["category"] = category
+    a["findings"][0]["tier"] = "unprotected" if not checks else "reachable"
+    a["findings"][0]["reachable_paths"] = [{
+        "api": "MmMapIoSpace", "function": "Dispatch", "call_site": "0x1",
+        "from_dispatch": True, "checks": list(checks)}]
+    a["traits"] = {"functions": 40, "slot_count": 3, "pnp_bound": False,
+                   "dispatch_kind": "irp", "device_acl": False, **traits}
+    return a
+
+
+def test_small_legacy_driver_with_unguarded_primitive_is_vulnerable():
+    assert deterministic_verdict(_with_path()).verdict == "vulnerable"
+
+
+def test_pnp_hardware_driver_is_not_flagged_for_port_or_mmio_access():
+    v = deterministic_verdict(_with_path(pnp_bound=True))
+    assert v.verdict != "vulnerable"
+
+
+def test_large_subsystem_driver_is_not_flagged_for_kernel_primitive():
+    v = deterministic_verdict(_with_path("process_control", functions=1500))
     assert v.verdict == "inconclusive" and "Review" in v.rationale
+
+
+def test_privilege_check_on_path_clears_the_primitive():
+    v = deterministic_verdict(_with_path(checks=("privilege_check",)))
+    assert v.verdict == "not_vulnerable"
+
+
+def test_probing_alone_is_not_authorisation():
+    assert deterministic_verdict(_with_path(checks=("input_probing",))).verdict == "vulnerable"
+
+
+def test_unresolved_dispatch_stays_inconclusive():
+    a = _assessment()
+    a["traits"] = {"dispatch_kind": "none"}
+    assert deterministic_verdict(a).verdict == "inconclusive"
 
 
 def test_deterministic_known_vulnerable_is_vulnerable():
@@ -135,7 +162,10 @@ def test_decide_uses_valid_llm_verdict_and_keeps_deterministic():
         "cited_evidence_ids": ["imp-abc123"],
         "per_finding": [{"category": "physical_memory", "assessment": "exposed"}],
     })
-    v = decide(_assessment(), Config(), provider=FakeProvider(reply))
+    a = _assessment()
+    a["findings"][0]["reachable_paths"] = [
+        {"api": "MmMapIoSpace", "function": "Dispatch", "call_site": "0x1", "from_dispatch": True, "checks": []}]
+    v = decide(a, Config(), provider=FakeProvider(reply))
     assert v.source == "llm" and v.verdict == "vulnerable"
     assert v.model == "fake:test" and v.deterministic["source"] == "deterministic"
 
