@@ -20,6 +20,8 @@ that invents or omits citations is rejected automatically.
 input file/folder/archive
   └─ discovery: recursive unpack (zip/cab/msi/7z/...), carving, dedup by SHA-256
        └─ static: PE inspection → capability catalog → YARA rules
+            └─ native: x64 instruction pass (capstone + .pdata): MSR / port-I/O /
+                 CR-write sinks, recovered IRP handlers, call paths to sinks
             └─ deep (optional): Ghidra headless → dispatch handlers → call paths
                  to dangerous APIs → which access checks sit on each path
                  └─ verdict: deterministic, or LLM (Gemini/Ollama) with cited evidence
@@ -35,6 +37,12 @@ Findings move up confidence tiers only with stronger evidence:
 | `reachable` | ...and code reaches it from a dispatch handler, with a check on the path | Ghidra |
 | `unprotected` | ...reachable with **no** access check found on the path | Ghidra |
 | `known_vulnerable` | an analyst-reviewed YARA rule identifies the driver | rules/accepted |
+
+The deterministic verdict looks for the BYOVD *profile*: a dangerous primitive
+reachable from the device-control handler of a small, single-purpose driver
+that is not a PnP hardware driver, with no real authorisation check on the
+path (buffer probing does not count). Large subsystem drivers and PnP hardware
+drivers that reach the same APIs legitimately stay out of the `vulnerable` bucket.
 
 Verdicts are `vulnerable`, `not_vulnerable` or `inconclusive`. *Inconclusive*
 is a deliberate abstention when the evidence does not settle the question.
@@ -78,6 +86,12 @@ guardian report <job_id>                             # regenerate a report
 
 Reports are written to `work\reports\` (gitignored).
 
+By default the AI **arbitrates only drivers the rules left `inconclusive`**;
+rule verdicts that already committed are kept. Set `GUARDIAN_LLM_SCOPE=all` to
+let it decide every driver (measured worse on held-out data, see below). Gemini
+calls are paced to `GUARDIAN_GEMINI_RPM` requests per minute (default 10) and
+per-minute 429s are retried.
+
 For the local AI provider, install Ollama, then run `ollama pull qwen3:4b`.
 The web UI enables **Deep + AI** when it finds either a configured Gemini key
 or that local Ollama model. The AI sees the structured static and Ghidra
@@ -99,6 +113,24 @@ clearly if Ghidra is missing instead of silently becoming a fast scan.
 Light and dark themes; the toggle is next to the title. Every chart has a
 matching data table for screen readers, and all motion is disabled under
 `prefers-reduced-motion`.
+
+### Measured accuracy
+
+Fast mode (static + native analysis, no Ghidra), strict counting
+(inconclusive counts as benign):
+
+| Run | Drivers | Precision | Recall | Accuracy |
+| --- | ---: | ---: | ---: | ---: |
+| Tuning corpus | 70 | 1.00 | 0.77 | 0.90 |
+| Validation corpus (overlaps tuning positives) | 80 | 1.00 | 0.83 | 0.91 |
+| **Held-out** (SHA-256-disjoint from both) | 53 | 1.00 | 0.82 | 0.89 |
+| Held-out + Gemini arbiter | 53 | 0.90 | 0.85 | 0.85 |
+| Held-out + Gemini deciding everything | 53 | 0.89 | 0.73 | 0.77 |
+
+Caveats: rules were tuned on the first two corpora; the held-out set has only
+20 benign drivers (all Microsoft inbox) so precision rests on few negatives.
+Remaining misses are loaders, WDF-callback-only drivers, packed drivers and
+large PnP drivers. See HANDOFF.md section 0 for details.
 
 ### Building a labelled corpus
 
